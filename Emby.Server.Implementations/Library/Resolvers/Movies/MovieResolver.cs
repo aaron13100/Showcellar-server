@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-29.
 #nullable disable
 
 using System;
@@ -479,7 +480,9 @@ namespace Emby.Server.Implementations.Library.Resolvers.Movies
                     movie.IsInMixedFolder = false;
                     if (collectionType == CollectionType.movies || collectionType is null)
                     {
-                        movie.Name = Path.GetFileName(movie.ContainingFolderPath);
+                        var folderName = VideoResolver.CleanDateTime(Path.GetFileName(movie.ContainingFolderPath), NamingOptions);
+                        movie.Name = folderName.Name;
+                        movie.ProductionYear ??= folderName.Year;
                     }
 
                     return movie;

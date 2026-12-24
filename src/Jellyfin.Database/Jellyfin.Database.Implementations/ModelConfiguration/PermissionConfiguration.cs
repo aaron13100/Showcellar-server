@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 using Jellyfin.Database.Implementations.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -14,10 +15,8 @@ namespace Jellyfin.Database.Implementations.ModelConfiguration
         {
             // Used to get a user's permissions or a specific permission for a user.
             // Also prevents multiple values being created for a user.
-            // Filtered over non-null user ids for when other entities (groups, API keys) get permissions
             builder
                 .HasIndex(p => new { p.UserId, p.Kind })
-                .HasFilter("[UserId] IS NOT NULL")
                 .IsUnique();
         }
     }

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -25,10 +26,26 @@ public static class FfProbeKeyframeExtractor
             StartInfo = new ProcessStartInfo
             {
                 FileName = ffProbePath,
-                Arguments = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "-fflags +genpts -v error -skip_frame nokey -show_entries format=duration -show_entries stream=duration -show_entries packet=pts_time,flags -select_streams v -of csv \"{0}\"",
-                    filePath),
+                ArgumentList =
+                {
+                    "-fflags",
+                    "+genpts",
+                    "-v",
+                    "error",
+                    "-skip_frame",
+                    "nokey",
+                    "-show_entries",
+                    "format=duration",
+                    "-show_entries",
+                    "stream=duration",
+                    "-show_entries",
+                    "packet=pts_time,flags",
+                    "-select_streams",
+                    "v",
+                    "-of",
+                    "csv",
+                    filePath
+                },
 
                 CreateNoWindow = true,
                 UseShellExecute = false,
@@ -48,10 +65,9 @@ public static class FfProbeKeyframeExtractor
             {
                 process.PriorityClass = ProcessPriorityClass.BelowNormal;
             }
-            catch
+            catch (Exception ex)
             {
-                // We do not care if process priority setting fails
-                // Ideally log a warning but this does not have a logger available
+                Trace.TraceWarning("Failed to lower ffprobe priority for {0}: {1}", filePath, ex);
             }
 
             return ParseStream(process.StandardOutput);
@@ -65,9 +81,9 @@ public static class FfProbeKeyframeExtractor
                     process.Kill();
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // We do not care if this fails
+                Trace.TraceWarning("Failed to stop ffprobe after an error processing {0}: {1}", filePath, ex);
             }
 
             throw;

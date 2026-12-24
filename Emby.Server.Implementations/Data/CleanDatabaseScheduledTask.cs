@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 #pragma warning disable CS1591
 
 using System;
@@ -11,6 +12,7 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Playlists;
+using MediaBrowser.Controller.Providers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -22,17 +24,20 @@ public class CleanDatabaseScheduledTask : ILibraryPostScanTask
     private readonly ILogger<CleanDatabaseScheduledTask> _logger;
     private readonly IDbContextFactory<JellyfinDbContext> _dbProvider;
     private readonly IPathManager _pathManager;
+    private readonly IDirectoryService _directoryService;
 
     public CleanDatabaseScheduledTask(
         ILibraryManager libraryManager,
         ILogger<CleanDatabaseScheduledTask> logger,
         IDbContextFactory<JellyfinDbContext> dbProvider,
-        IPathManager pathManager)
+        IPathManager pathManager,
+        IDirectoryService directoryService)
     {
         _libraryManager = libraryManager;
         _logger = logger;
         _dbProvider = dbProvider;
         _pathManager = pathManager;
+        _directoryService = directoryService;
     }
 
     public async Task Run(IProgress<double> progress, CancellationToken cancellationToken)
@@ -138,7 +143,7 @@ public class CleanDatabaseScheduledTask : ILibraryPostScanTask
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (playlist.IsFile && !File.Exists(playlist.Path))
+            if (playlist.IsFile && !File.Exists(playlist.Path) && !playlist.IsInUnreadableLibraryLocation(_directoryService))
             {
                 _logger.LogInformation("Removing file-based playlist {Name} because source file {Path} no longer exists", playlist.Name, playlist.Path);
                 _libraryManager.DeleteItem(playlist, new DeleteOptions { DeleteFileLocation = false });

@@ -1,9 +1,11 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-08, 2026-11-15, 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Emby.Server.Implementations;
 using Emby.Server.Implementations.Session;
 using Jellyfin.Api.WebSocketListeners;
+using Jellyfin.Data;
 using Jellyfin.Database.Implementations;
 using Jellyfin.Drawing;
 using Jellyfin.Drawing.Skia;
@@ -12,6 +14,7 @@ using Jellyfin.Server.Implementations.Activity;
 using Jellyfin.Server.Implementations.Devices;
 using Jellyfin.Server.Implementations.Events;
 using Jellyfin.Server.Implementations.Extensions;
+using Jellyfin.Server.Implementations.ExternalAuth;
 using Jellyfin.Server.Implementations.Security;
 using Jellyfin.Server.Implementations.Trickplay;
 using Jellyfin.Server.Implementations.Users;
@@ -31,6 +34,7 @@ using MediaBrowser.Providers.Lyric;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using SlopTank.ExternalAuth;
 
 namespace Jellyfin.Server
 {
@@ -96,6 +100,36 @@ namespace Jellyfin.Server
 
             serviceCollection.AddSingleton<IAuthorizationContext, AuthorizationContext>();
 
+            // SlopTank external-login seam: the generic provider-neutral core
+            // services, plus the server-backed session authority over the real
+            // authorization path. Registered before plugin registrators run so
+            // a plugin's fail-closed fallback authority can never replace it.
+            // The mint store with the host liveness probe: a handle whose
+            // underlying server session is gone (logout, user disable,
+            // token replacement) resolves as dead, closing both new
+            // requests and tracked open channels. Registered before the
+            // core TryAdd so exactly one store exists.
+            serviceCollection.AddSingleton(sp => new SlopTank.ExternalAuth.ExternalAuthSessionMintStore(
+                sp.GetRequiredService<SlopTank.ExternalAuth.ExternalAuthSessionMintOptions>())
+            {
+                SessionLivenessProbe = session =>
+                {
+                    var devices = sp.GetRequiredService<IDeviceManager>();
+                    var users = sp.GetRequiredService<IUserManager>();
+                    if (devices.GetDevices(new Jellyfin.Data.Queries.DeviceQuery { AccessToken = session.AccessToken }).Items.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    var user = users.GetUserById(session.UserId);
+                    return user is not null && !user.HasPermission(Jellyfin.Database.Implementations.Enums.PermissionKind.IsDisabled);
+                },
+            });
+            SlopTank.ExternalAuth.ServiceCollectionExtensions.AddSlopTankExternalAuth(serviceCollection);
+            serviceCollection.AddSingleton<IExternalAuthSessionAuthority, ServerExternalAuthSessionAuthority>();
+            serviceCollection.AddSingleton<SlopTank.ExternalAuth.IExternalAuthCredentialReader, ServerExternalAuthCredentialReader>();
+            serviceCollection.AddSingleton<SlopTank.ExternalAuth.IExternalAuthSessionMinter, ExternalAuthSessionMinter>();
+
             serviceCollection.AddScoped<IAuthenticationManager, AuthenticationManager>();
 
             foreach (var type in GetExportTypes<ILyricProvider>())
@@ -121,7 +155,7 @@ namespace Jellyfin.Server
             yield return typeof(JellyfinDbContext).Assembly;
 
             // Jellyfin.Server.Implementations
-            yield return typeof(ServiceCollectionExtensions).Assembly;
+            yield return typeof(Jellyfin.Server.Implementations.Extensions.ServiceCollectionExtensions).Assembly;
 
             // Jellyfin.LiveTv
             yield return typeof(LiveTvManager).Assembly;

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 #pragma warning disable RS0030 // Do not use banned APIs
 using System.IO;
 using System.Linq;
@@ -24,7 +25,7 @@ internal class ReseedFolderFlag : IAsyncMigrationRoutine
     private readonly IDbContextFactory<JellyfinDbContext> _provider;
 
     public ReseedFolderFlag(
-            IStartupLogger<MigrateLibraryDb> startupLogger,
+            IStartupLogger<ReseedFolderFlag> startupLogger,
             IDbContextFactory<JellyfinDbContext> provider,
             IServerApplicationPaths paths)
     {

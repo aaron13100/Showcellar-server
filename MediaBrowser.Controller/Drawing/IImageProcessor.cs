@@ -1,7 +1,9 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-12.
 #pragma warning disable CS1591
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
@@ -100,6 +102,29 @@ namespace MediaBrowser.Controller.Drawing
         /// <param name="options">The options.</param>
         /// <returns>Task.</returns>
         Task<(string Path, string? MimeType, DateTime DateModified)> ProcessImage(ImageProcessingOptions options);
+
+        /// <summary>
+        /// Resolves an image for delivery, including its body if already retained in memory.
+        /// </summary>
+        /// <param name="options">The image processing options.</param>
+        /// <returns>The file location and metadata, plus optional retained bytes.</returns>
+        async Task<(string Path, string? MimeType, DateTime DateModified, byte[]? Bytes)> GetImageForDelivery(ImageProcessingOptions options)
+        {
+            var (path, mimeType, dateModified) = await ProcessImage(options).ConfigureAwait(false);
+            return (path, mimeType, dateModified, null);
+        }
+
+        /// <summary>
+        /// Prepares a rendition for future requests.
+        /// </summary>
+        /// <param name="options">The image processing options.</param>
+        /// <param name="cancellationToken">The token to cancel warming.</param>
+        /// <returns>The warming task.</returns>
+        Task WarmImage(ImageProcessingOptions options, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ProcessImage(options).WaitAsync(cancellationToken);
+        }
 
         /// <summary>
         /// Gets the supported image output formats.

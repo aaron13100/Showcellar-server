@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
 using System;
 using System.IO;
 using System.Net.Mime;
@@ -56,13 +57,25 @@ public class ExceptionMiddleware
         }
         catch (Exception ex)
         {
+            var caughtException = ex;
+            ex = GetActualException(ex);
+
+            if (IsSingleCancellation(caughtException)
+                && context.RequestAborted.IsCancellationRequested)
+            {
+                _logger.LogDebug(
+                    "Request aborted by client: {ExceptionMessage}. URL {Method} {Url}.",
+                    ex.Message.TrimEnd('.'),
+                    context.Request.Method,
+                    context.Request.Path);
+                return;
+            }
+
             if (context.Response.HasStarted)
             {
                 _logger.LogWarning("The response has already started, the exception middleware will not be executed.");
                 throw;
             }
-
-            ex = GetActualException(ex);
 
             bool ignoreStackTrace =
                 ex is SocketException
@@ -98,6 +111,21 @@ public class ExceptionMiddleware
                     : "Error processing request.";
             await context.Response.WriteAsync(errorContent).ConfigureAwait(false);
         }
+    }
+
+    private static bool IsSingleCancellation(Exception ex)
+    {
+        while (ex is AggregateException aggregate)
+        {
+            if (aggregate.InnerExceptions.Count != 1)
+            {
+                return false;
+            }
+
+            ex = aggregate.InnerExceptions[0];
+        }
+
+        return ex is OperationCanceledException;
     }
 
     private static Exception GetActualException(Exception ex)

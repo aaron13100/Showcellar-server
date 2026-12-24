@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-22, 2026-12-23.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -52,7 +53,7 @@ public sealed class DisplayPreferencesManager : IDisplayPreferencesManager
 
         if (prefs is null)
         {
-            prefs = new ItemDisplayPreferences(userId, Guid.Empty, client);
+            prefs = new ItemDisplayPreferences(userId, itemId, client);
             dbContext.ItemDisplayPreferences.Add(prefs);
             dbContext.SaveChanges();
         }
@@ -84,6 +85,7 @@ public sealed class DisplayPreferencesManager : IDisplayPreferencesManager
     public void SetCustomItemDisplayPreferences(Guid userId, Guid itemId, string client, Dictionary<string, string?> customPreferences)
     {
         using var dbContext = _dbContextFactory.CreateDbContext();
+        using var transaction = dbContext.Database.BeginTransaction();
         dbContext.CustomItemDisplayPreferences.Where(prefs => prefs.UserId.Equals(userId)
                             && prefs.ItemId.Equals(itemId)
                             && prefs.Client == client)
@@ -95,15 +97,43 @@ public sealed class DisplayPreferencesManager : IDisplayPreferencesManager
                 .Add(new CustomItemDisplayPreferences(userId, itemId, client, key, value));
         }
 
-        dbContext.SaveChanges();
+        // The database lock policy can signal a failed save with a negative result.
+        if (dbContext.SaveChanges() < 0)
+        {
+            throw new DbUpdateException("Failed to save custom display preferences.");
+        }
+
+        transaction.Commit();
     }
 
     /// <inheritdoc/>
     public void UpdateDisplayPreferences(DisplayPreferences displayPreferences)
     {
         using var dbContext = _dbContextFactory.CreateDbContext();
-        dbContext.DisplayPreferences.Attach(displayPreferences).State = EntityState.Modified;
-        dbContext.SaveChanges();
+        var retainedSectionIds = displayPreferences.HomeSections.Select(section => section.Id).ToArray();
+        using var transaction = dbContext.Database.BeginTransaction();
+        try
+        {
+            // Attaching the detached preference graph cannot track sections removed by the caller.
+            dbContext.Set<HomeSection>()
+                .Where(section => section.DisplayPreferencesId == displayPreferences.Id
+                    && !retainedSectionIds.Contains(section.Id))
+                .ExecuteDelete();
+
+            dbContext.DisplayPreferences.Attach(displayPreferences).State = EntityState.Modified;
+            // The database lock policy can signal a failed save with a negative result.
+            if (dbContext.SaveChanges() < 0)
+            {
+                throw new DbUpdateException("Failed to save display preferences.");
+            }
+        }
+        catch
+        {
+            transaction.Rollback();
+            throw;
+        }
+
+        transaction.Commit();
     }
 
     /// <inheritdoc/>

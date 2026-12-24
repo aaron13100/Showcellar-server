@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-21.
 #pragma warning disable RS0030 // Do not use banned APIs
 #pragma warning disable CA1304 // Specify CultureInfo
 #pragma warning disable CA1311 // Specify a culture or use an invariant version
@@ -13,6 +14,9 @@ using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.PlaybackPreparation;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Querying;
 using Microsoft.EntityFrameworkCore;
@@ -396,6 +400,36 @@ public sealed partial class BaseItemRepository
     }
 
     /// <summary>
+    /// Hides unprobed media from user-scoped queries. When playback preparation is installed or
+    /// configured, it also hides movies and episodes awaiting verification. Queries without a user and queries that set
+    /// <see cref="InternalItemsQuery.IncludeIncompleteIngest"/>, keep seeing every row, so a scan still
+    /// finds its own Pending children and cannot duplicate them.
+    /// Applied by both TranslateQuery and ApplyAccessFiltering because several listings (counts, next-up,
+    /// descendants) reach the access filter without going through TranslateQuery.
+    /// </summary>
+    /// <param name="baseQuery">The query to filter.</param>
+    /// <param name="filter">The caller's filter.</param>
+    /// <returns>The query with the applicable ingest and playback readiness filters.</returns>
+    private IQueryable<BaseItemEntity> ApplyIngestVisibility(IQueryable<BaseItemEntity> baseQuery, InternalItemsQuery filter)
+    {
+        if (filter.User is null || filter.IncludeIncompleteIngest)
+        {
+            return baseQuery;
+        }
+
+        baseQuery = baseQuery.Where(e => e.IngestState == IngestState.Complete);
+        if (_appHost.Resolve<IPlaybackPreparationService>() is { RequiresVerifiedPlayback: false })
+        {
+            return baseQuery;
+        }
+
+        var movieType = typeof(Movie).FullName!;
+        var episodeType = typeof(Episode).FullName!;
+        return baseQuery.Where(e =>
+            (e.Type != movieType && e.Type != episodeType) || e.PlaybackReadiness == PlaybackReadiness.Ready);
+    }
+
+    /// <summary>
     /// Applies user access filtering to a query.
     /// Includes TopParentIds, parental rating, and tag filtering.
     /// </summary>
@@ -405,6 +439,8 @@ public sealed partial class BaseItemRepository
         IQueryable<BaseItemEntity> baseQuery,
         InternalItemsQuery filter)
     {
+        baseQuery = ApplyIngestVisibility(baseQuery, filter);
+
         // Apply TopParentIds filtering (library folder access)
         if (filter.TopParentIds.Length > 0)
         {

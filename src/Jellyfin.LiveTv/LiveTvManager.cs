@@ -1,3 +1,5 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-17.
+
 #nullable disable
 
 #pragma warning disable CS1591
@@ -1209,8 +1211,7 @@ namespace Jellyfin.LiveTv
             {
                 Services = services,
                 IsEnabled = services.Length > 0,
-                EnabledUsers = _userManager.GetUsers()
-                    .Where(IsLiveTvEnabled)
+                EnabledUsers = GetEnabledUsers()
                     .Select(i => i.Id.ToString("N", CultureInfo.InvariantCulture))
                     .ToArray()
             };
@@ -1218,15 +1219,15 @@ namespace Jellyfin.LiveTv
             return info;
         }
 
-        private bool IsLiveTvEnabled(User user)
-        {
-            return user.HasPermission(PermissionKind.EnableLiveTvAccess) && (Services.Count > 1 || _config.GetLiveTvConfiguration().TunerHosts.Length > 0);
-        }
-
         public IEnumerable<User> GetEnabledUsers()
         {
+            if (Services.Count <= 1 && _config.GetLiveTvConfiguration().TunerHosts.Length == 0)
+            {
+                return Array.Empty<User>();
+            }
+
             return _userManager.GetUsers()
-                .Where(IsLiveTvEnabled);
+                .Where(user => user.HasPermission(PermissionKind.EnableLiveTvAccess));
         }
 
         /// <summary>

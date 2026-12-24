@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-15, 2026-12-23.
 #nullable disable
 
 #pragma warning disable CS1591, SA1401
@@ -27,6 +28,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Providers;
+using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
@@ -97,6 +99,14 @@ namespace MediaBrowser.Controller.Entities
 
         private string _originalLanguage;
 
+        private float? _lufs;
+
+        private float? _normalizationGain;
+
+        private float? _criticRating;
+
+        private float? _communityRating;
+
         public const char SlugChar = '-';
 
         protected BaseItem()
@@ -138,6 +148,34 @@ namespace MediaBrowser.Controller.Entities
         public bool IsVirtualItem { get; set; }
 
         /// <summary>
+        /// Gets or sets the stable logical content identity used by permalinks.
+        /// </summary>
+        [JsonIgnore]
+        public Guid? PermalinkContentId { get; set; }
+
+        /// <summary>
+        /// Gets or sets how far this item has progressed through ingest. Persisted in its own column
+        /// (not the JSON blob). Anything other than Complete is hidden from user-facing listings.
+        /// </summary>
+        /// <value>The ingest state.</value>
+        [JsonIgnore]
+        public IngestState IngestState { get; set; }
+
+        /// <summary>
+        /// Gets or sets whether a primary playable video has passed compatibility preparation.
+        /// This is separate from <see cref="IngestState"/>: a successful media probe does not make
+        /// the item eligible for user playback.
+        /// </summary>
+        [JsonIgnore]
+        public PlaybackReadiness PlaybackReadiness { get; set; }
+
+        [JsonIgnore]
+        public string PlaybackReadyObjectIdentity { get; set; }
+
+        [JsonIgnore]
+        public string PlaybackReadyAlgorithmVersion { get; set; }
+
+        /// <summary>
         /// Gets or sets the album.
         /// </summary>
         /// <value>The album.</value>
@@ -149,14 +187,22 @@ namespace MediaBrowser.Controller.Entities
         /// </summary>
         /// <value>The LUFS Value.</value>
         [JsonIgnore]
-        public float? LUFS { get; set; }
+        public float? LUFS
+        {
+            get => _lufs;
+            set => _lufs = FiniteOrNull(value);
+        }
 
         /// <summary>
         /// Gets or sets the gain required for audio normalization.
         /// </summary>
         /// <value>The gain required for audio normalization.</value>
         [JsonIgnore]
-        public float? NormalizationGain { get; set; }
+        public float? NormalizationGain
+        {
+            get => _normalizationGain;
+            set => _normalizationGain = FiniteOrNull(value);
+        }
 
         /// <summary>
         /// Gets or sets the channel identifier.
@@ -540,8 +586,8 @@ namespace MediaBrowser.Controller.Entities
                 {
                     if (!string.IsNullOrEmpty(ForcedSortName))
                     {
-                        // Need the ToLower because that's what CreateSortName does
-                        _sortName = ModifySortChunks(ForcedSortName).ToLowerInvariant();
+                        // Run the forced sort name through the same cleaning as auto-generated sort names.
+                        _sortName = GetSortName(ForcedSortName, EnableAlphaNumericSorting, ConfigurationManager.Configuration);
                     }
                     else
                     {
@@ -605,7 +651,11 @@ namespace MediaBrowser.Controller.Entities
         /// </summary>
         /// <value>The critic rating.</value>
         [JsonIgnore]
-        public float? CriticRating { get; set; }
+        public float? CriticRating
+        {
+            get => _criticRating;
+            set => _criticRating = FiniteOrNull(value);
+        }
 
         /// <summary>
         /// Gets or sets the custom rating.
@@ -657,7 +707,11 @@ namespace MediaBrowser.Controller.Entities
         /// </summary>
         /// <value>The community rating.</value>
         [JsonIgnore]
-        public float? CommunityRating { get; set; }
+        public float? CommunityRating
+        {
+            get => _communityRating;
+            set => _communityRating = FiniteOrNull(value);
+        }
 
         /// <summary>
         /// Gets or sets the run time ticks.
@@ -926,19 +980,31 @@ namespace MediaBrowser.Controller.Entities
         /// <returns>System.String.</returns>
         protected virtual string CreateSortName()
         {
-            if (Name is null)
+            return GetSortName(Name, EnableAlphaNumericSorting, ConfigurationManager.Configuration);
+        }
+
+        /// <summary>
+        /// Cleans a raw name into its sortable form by applying the configured sort rules.
+        /// </summary>
+        /// <param name="name">The raw name to clean.</param>
+        /// <param name="enableAlphaNumericSorting">Whether alphanumeric sorting rules should be applied.</param>
+        /// <param name="configuration">The server configuration providing the sort rules.</param>
+        /// <returns>The cleaned, sortable name, or <c>null</c> if <paramref name="name"/> is <c>null</c>.</returns>
+        public static string GetSortName(string name, bool enableAlphaNumericSorting, ServerConfiguration configuration)
+        {
+            if (name is null)
             {
                 return null; // some items may not have name filled in properly
             }
 
-            if (!EnableAlphaNumericSorting)
+            if (!enableAlphaNumericSorting)
             {
-                return Name.TrimStart();
+                return name.TrimStart();
             }
 
-            var sortable = Name.Trim().ToLowerInvariant();
+            var sortable = name.Trim().ToLowerInvariant();
 
-            foreach (var search in ConfigurationManager.Configuration.SortRemoveWords)
+            foreach (var search in configuration.SortRemoveWords)
             {
                 // Remove from beginning if a space follows
                 if (sortable.StartsWith(search + " ", StringComparison.Ordinal))
@@ -956,12 +1022,12 @@ namespace MediaBrowser.Controller.Entities
                 }
             }
 
-            foreach (var removeChar in ConfigurationManager.Configuration.SortRemoveCharacters)
+            foreach (var removeChar in configuration.SortRemoveCharacters)
             {
                 sortable = sortable.Replace(removeChar, string.Empty, StringComparison.Ordinal);
             }
 
-            foreach (var replaceChar in ConfigurationManager.Configuration.SortReplaceCharacters)
+            foreach (var replaceChar in configuration.SortReplaceCharacters)
             {
                 sortable = sortable.Replace(replaceChar, " ", StringComparison.Ordinal);
             }
@@ -1311,6 +1377,15 @@ namespace MediaBrowser.Controller.Entities
         }
 
         /// <summary>
+        /// Treats a rating or gain that is not a finite number as no value, since NaN and infinity
+        /// cannot be stored by every database or written as JSON.
+        /// </summary>
+        /// <param name="value">The value to check.</param>
+        /// <returns><paramref name="value"/> when it is finite or has no value, otherwise <see langword="null"/>.</returns>
+        private static float? FiniteOrNull(float? value)
+            => value.HasValue && !float.IsFinite(value.Value) ? null : value;
+
+        /// <summary>
         /// Derives the prefix shared by the supplied media source items' file names, used to strip the
         /// common part and surface a short version label per source. Returns null when there are fewer
         /// than two file-based sources, since there is nothing to differentiate.
@@ -1421,7 +1496,8 @@ namespace MediaBrowser.Controller.Entities
             {
                 try
                 {
-                    if (IsFileProtocol)
+                    // Owned items are reconciled against the files that can be seen, so only do it where they can be.
+                    if (IsFileProtocol && !IsInUnreadableLibraryLocation(options.DirectoryService))
                     {
                         requiresSave = await RefreshedOwnedItems(options, GetFileSystemChildren(options.DirectoryService), cancellationToken).ConfigureAwait(false);
                     }
@@ -1503,6 +1579,17 @@ namespace MediaBrowser.Controller.Entities
         public void SetParent(Folder parent)
         {
             ParentId = parent is null ? Guid.Empty : parent.Id;
+        }
+
+        /// <summary>
+        /// Whether the library location holding this item cannot be read, for example because its drive is offline.
+        /// A file that cannot be found there has not been shown to be gone, so nothing may be removed on that account.
+        /// </summary>
+        /// <param name="directoryService">The directory service.</param>
+        /// <returns><c>true</c> if the item has a library location and it is inaccessible or empty.</returns>
+        public bool IsInUnreadableLibraryLocation(IDirectoryService directoryService)
+        {
+            return GetTopParent() is { } location && !directoryService.IsAccessible(location.ContainingFolderPath);
         }
 
         /// <summary>

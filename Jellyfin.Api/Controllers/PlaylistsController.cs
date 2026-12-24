@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-22.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -521,7 +522,7 @@ public class PlaylistsController : BaseJellyfinApiController
         [FromQuery] int? imageTypeLimit,
         [FromQuery, ModelBinder(typeof(CommaDelimitedCollectionModelBinder))] ImageType[] enableImageTypes)
     {
-        var callingUserId = userId ?? User.GetUserId();
+        var callingUserId = RequestHelpers.GetUserId(User, userId);
         var playlist = _playlistManager.GetPlaylistForUser(playlistId, callingUserId);
         if (playlist is null)
         {
@@ -537,7 +538,7 @@ public class PlaylistsController : BaseJellyfinApiController
             return Forbid();
         }
 
-        var user = _userManager.GetUserById(callingUserId);
+        var user = _userManager.GetUserOrDefault(callingUserId);
         var items = playlist.GetManageableItems().Where(i => i.Item2.IsVisible(user)).ToArray();
         var count = items.Length;
         if (startIndex.HasValue)

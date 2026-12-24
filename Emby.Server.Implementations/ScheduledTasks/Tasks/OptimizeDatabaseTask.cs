@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -11,7 +12,7 @@ using Microsoft.Extensions.Logging;
 namespace Emby.Server.Implementations.ScheduledTasks.Tasks;
 
 /// <summary>
-/// Optimizes Jellyfin's database by issuing a VACUUM command.
+/// Optimizes Jellyfin's database by checkpointing its write-ahead log and refreshing the query planner statistics.
 /// </summary>
 public class OptimizeDatabaseTask : IScheduledTask, IConfigurableScheduledTask
 {
@@ -73,7 +74,7 @@ public class OptimizeDatabaseTask : IScheduledTask, IConfigurableScheduledTask
     /// <inheritdoc />
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
-        // Vacuuming/checkpointing requires an exclusive lock on the database. Running it while a library scan is in
+        // Checkpointing blocks writers while it runs. Running it while a library scan is in
         // progress causes both operations to contend for the database and can stall the scan, so defer optimization
         // until no scan is running. The task will run again on its next trigger.
         if (_libraryManager.IsScanRunning)
@@ -82,7 +83,7 @@ public class OptimizeDatabaseTask : IScheduledTask, IConfigurableScheduledTask
             return;
         }
 
-        _logger.LogInformation("Optimizing and vacuuming jellyfin.db...");
+        _logger.LogInformation("Optimizing jellyfin.db...");
 
         try
         {

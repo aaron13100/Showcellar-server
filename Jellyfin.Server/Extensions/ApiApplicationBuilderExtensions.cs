@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-21, 2026-07-26, 2026-08-03, 2026-08-13, 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
 using System.Collections.Generic;
 using Jellyfin.Api.Middleware;
 using MediaBrowser.Common.Net;
@@ -44,15 +45,15 @@ namespace Jellyfin.Server.Extensions
                 })
                 .UseSwaggerUI(c =>
                 {
-                    c.DocumentTitle = "Jellyfin API";
-                    c.SwaggerEndpoint($"/{baseUrl}api-docs/openapi.json", "Jellyfin API");
+                    c.DocumentTitle = "Showcellar API";
+                    c.SwaggerEndpoint($"/{baseUrl}api-docs/openapi.json", "Showcellar API");
                     c.InjectStylesheet($"/{baseUrl}api-docs/swagger/custom.css");
                     c.RoutePrefix = "api-docs/swagger";
                     c.UseRequestInterceptor("""(req) => { req.headers['Authorization'] = `MediaBrowser Token=\"${req.headers['Authorization']}\"`; return req; }""");
                 })
                 .UseReDoc(c =>
                 {
-                    c.DocumentTitle = "Jellyfin API";
+                    c.DocumentTitle = "Showcellar API";
                     c.SpecUrl($"/{baseUrl}api-docs/openapi.json");
                     c.InjectStylesheet($"/{baseUrl}api-docs/redoc/custom.css");
                     c.RoutePrefix = "api-docs/redoc";

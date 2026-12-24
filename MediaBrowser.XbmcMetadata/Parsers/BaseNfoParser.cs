@@ -1,9 +1,11 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-04, 2026-12-05.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml;
 using Jellyfin.Data.Enums;
@@ -30,6 +32,13 @@ namespace MediaBrowser.XbmcMetadata.Parsers
     public class BaseNfoParser<T>
         where T : BaseItem
     {
+        // Syntax that file names carry and titles do not: a season and episode marker, or a release tag.
+        // Deliberately narrower than NamingOptions' cleaning patterns, which also match words and years
+        // that real titles contain ("1980-1990", "Proper").
+        private static readonly Regex FileNameSyntax = new(
+            @"(?<![a-z0-9])(?:s\d{1,4}[ ._-]?e\d{1,4}|(?:\d{3,4}[pi]|blu-?ray|b[dr]rip|dvdrip|web-?dl|webrip|hdtv|x26[45]|hevc)(?![a-z0-9]))",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
         private readonly IConfigurationManager _config;
         private readonly IUserManager _userManager;
         private readonly IUserDataManager _userDataManager;
@@ -110,7 +119,32 @@ namespace MediaBrowser.XbmcMetadata.Parsers
             _validProviderIds.Add("tmdbcol", "TmdbCollection");
             _validProviderIds.Add("imdb_id", "Imdb");
 
+            var nameBeforeNfo = item.Item.Name;
             Fetch(item, metadataFile, GetXmlReaderSettings(), cancellationToken);
+
+            // An NFO saved while the item was still named after its file (a
+            // provider had no answer yet) records that placeholder as the
+            // title, and a title read from an NFO is never replaced by a
+            // provider. Dropping it lets the item keep its own name and the
+            // providers fill in the real one.
+            if (IsFileNamePlaceholder(item.Item.Name, metadataFile))
+            {
+                item.Item.Name = nameBeforeNfo;
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="name"/> is only the NFO's own file name standing in for a title: it equals the
+        /// file stem and that stem is recognisably a file name. A title that merely matches its file name
+        /// ("Lilo &amp; Stitch.nfo") is a real title.
+        /// </summary>
+        /// <param name="name">The title read from the NFO.</param>
+        /// <param name="metadataFile">The NFO path.</param>
+        /// <returns><c>true</c> if the title is a file-name placeholder.</returns>
+        private static bool IsFileNamePlaceholder(string? name, string metadataFile)
+        {
+            var stem = Path.GetFileNameWithoutExtension(metadataFile);
+            return string.Equals(name, stem, StringComparison.OrdinalIgnoreCase) && FileNameSyntax.IsMatch(stem);
         }
 
         /// <summary>

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-22.
 namespace Jellyfin.Database.Implementations.Enums;
 
 /// <summary>
@@ -53,5 +54,10 @@ public enum HomeSectionType
     /// <summary>
     /// Continue Reading.
     /// </summary>
-    ResumeBook = 9
+    ResumeBook = 9,
+
+    /// <summary>
+    /// My List.
+    /// </summary>
+    Watchlist = 10
 }

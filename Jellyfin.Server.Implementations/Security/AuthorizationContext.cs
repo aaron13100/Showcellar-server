@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
 #pragma warning disable CS1591
 
 using System;
@@ -6,7 +7,9 @@ using System.Net;
 using System.Threading.Tasks;
 using Jellyfin.Data.Queries;
 using Jellyfin.Database.Implementations;
+using Jellyfin.Database.Implementations.Entities.Security;
 using Jellyfin.Extensions;
+using MediaBrowser.Common;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Devices;
@@ -14,6 +17,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Net;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Net.Http.Headers;
 
 namespace Jellyfin.Server.Implementations.Security
@@ -26,18 +30,24 @@ namespace Jellyfin.Server.Implementations.Security
         private readonly IServerApplicationHost _serverApplicationHost;
         private readonly IServerConfigurationManager _configurationManager;
 
+        // Keyed by the row of the Devices table (Device.Id), so a burst of requests from one device
+        // starts a single background save instead of one each.
+        private readonly BackgroundSaveCoalescer<int> _deviceSaves;
+
         public AuthorizationContext(
             IDbContextFactory<JellyfinDbContext> jellyfinDb,
             IUserManager userManager,
             IDeviceManager deviceManager,
             IServerApplicationHost serverApplicationHost,
-            IServerConfigurationManager configurationManager)
+            IServerConfigurationManager configurationManager,
+            ILogger<AuthorizationContext> logger)
         {
             _jellyfinDbProvider = jellyfinDb;
             _userManager = userManager;
             _deviceManager = deviceManager;
             _serverApplicationHost = serverApplicationHost;
             _configurationManager = configurationManager;
+            _deviceSaves = new BackgroundSaveCoalescer<int>(logger, "refreshed last activity of device row");
         }
 
         public Task<AuthorizationInfo> GetAuthorizationInfo(HttpContext requestContext)
@@ -187,7 +197,13 @@ namespace Jellyfin.Server.Implementations.Security
 
                     if (updateToken)
                     {
-                        await _deviceManager.UpdateDevice(device).ConfigureAwait(false);
+                        // The changes above are already on the shared in-memory device that every later request
+                        // reads. Writing the row is bookkeeping, so no request waits for the single SQLite write
+                        // lock (held for minutes by a scan or an optimise run) just to authenticate.
+                        // At most one save per device row runs at a time; a request that finds one running does
+                        // nothing, because the shared in-memory device already carries its change and the refresh
+                        // repeats after three minutes of activity.
+                        _deviceSaves.Start(device.Id, async () => await _deviceManager.UpdateDevice(device).ConfigureAwait(false));
                     }
                 }
                 else

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-22.
 using System;
 using System.ComponentModel.DataAnnotations;
 using System.Diagnostics.CodeAnalysis;
@@ -120,18 +121,6 @@ public class DisplayPreferencesController : BaseJellyfinApiController
     {
         userId = RequestHelpers.GetUserId(User, userId);
 
-        HomeSectionType[] defaults =
-        {
-            HomeSectionType.SmallLibraryTiles,
-            HomeSectionType.Resume,
-            HomeSectionType.ResumeAudio,
-            HomeSectionType.ResumeBook,
-            HomeSectionType.LiveTv,
-            HomeSectionType.NextUp,
-            HomeSectionType.LatestMedia,
-            HomeSectionType.None,
-        };
-
         if (!Guid.TryParse(displayPreferencesId, out var itemId))
         {
             itemId = displayPreferencesId.GetMD5();
@@ -181,13 +170,11 @@ public class DisplayPreferencesController : BaseJellyfinApiController
         foreach (var key in displayPreferences.CustomPrefs.Keys.Where(key => key.StartsWith("homesection", StringComparison.OrdinalIgnoreCase)))
         {
             var order = int.Parse(key.AsSpan().Slice("homesection".Length), CultureInfo.InvariantCulture);
-            if (!Enum.TryParse<HomeSectionType>(displayPreferences.CustomPrefs[key], true, out var type))
+            displayPreferences.CustomPrefs.Remove(key, out var selection);
+            if (Enum.TryParse<HomeSectionType>(selection, true, out var type))
             {
-                type = order < 8 ? defaults[order] : HomeSectionType.None;
+                existingDisplayPreferences.HomeSections.Add(new HomeSection { Order = order, Type = type });
             }
-
-            displayPreferences.CustomPrefs.Remove(key);
-            existingDisplayPreferences.HomeSections.Add(new HomeSection { Order = order, Type = type });
         }
 
         foreach (var key in displayPreferences.CustomPrefs.Keys.Where(key => key.StartsWith("landing-", StringComparison.OrdinalIgnoreCase)))

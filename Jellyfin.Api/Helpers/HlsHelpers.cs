@@ -1,12 +1,15 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-22.
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Api.Models.StreamingDtos;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
 using MediaBrowser.Model.IO;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Api.Helpers;
@@ -16,6 +19,9 @@ namespace Jellyfin.Api.Helpers;
 /// </summary>
 public static class HlsHelpers
 {
+    private static readonly Regex _uriAttributeRegex = new("URI=\"(?<uri>[^\"]+)\"", RegexOptions.CultureInvariant);
+    private static readonly Regex _childUriLineRegex = new("^(?!#)(?<uri>[^\\r\\n]+)$", RegexOptions.CultureInvariant | RegexOptions.Multiline);
+
     /// <summary>
     /// Waits for a minimum number of segments to be available.
     /// </summary>
@@ -111,6 +117,18 @@ public static class HlsHelpers
     /// <returns>The playlist text as a string.</returns>
     public static string GetLivePlaylistText(string path, StreamState state)
     {
+        return GetLivePlaylistText(path, state, default);
+    }
+
+    /// <summary>
+    /// Gets the hls playlist text and carries the parent request query to child resources.
+    /// </summary>
+    /// <param name="path">The path to the playlist file.</param>
+    /// <param name="state">The <see cref="StreamState"/>.</param>
+    /// <param name="queryString">The parent request query to inherit on child resources.</param>
+    /// <returns>The playlist text as a string.</returns>
+    public static string GetLivePlaylistText(string path, StreamState state, QueryString queryString)
+    {
         var text = File.ReadAllText(path);
 
         var segmentFormat = EncodingHelper.GetSegmentFileExtension(state.Request.SegmentContainer).TrimStart('.');
@@ -127,6 +145,43 @@ public static class HlsHelpers
             text = text.Replace(fmp4InitFileName, newFmp4InitFileName, StringComparison.InvariantCulture);
         }
 
-        return text;
+        return AddQueryStringToChildUris(text, queryString);
+    }
+
+    /// <summary>
+    /// Reads a playlist and carries the parent request query to relative child resources.
+    /// </summary>
+    /// <param name="path">Path to the playlist file.</param>
+    /// <param name="queryString">The parent request query to inherit on child resources.</param>
+    /// <returns>The playlist text with credentials retained on relative child resources.</returns>
+    public static string GetPlaylistText(string path, QueryString queryString)
+    {
+        return AddQueryStringToChildUris(File.ReadAllText(path), queryString);
+    }
+
+    private static string AddQueryStringToChildUris(string playlist, QueryString queryString)
+    {
+        if (!queryString.HasValue)
+        {
+            return playlist;
+        }
+
+        var query = queryString.Value![1..];
+        playlist = _uriAttributeRegex.Replace(playlist, match => "URI=\"" + AddQuery(match.Groups["uri"].Value, query) + "\"");
+        return _childUriLineRegex.Replace(playlist, match => AddQuery(match.Groups["uri"].Value, query));
+    }
+
+    private static string AddQuery(string uri, string query)
+    {
+        if (uri.StartsWith("//", StringComparison.Ordinal) || Uri.TryCreate(uri, UriKind.Absolute, out _))
+        {
+            return uri;
+        }
+
+        var fragmentIndex = uri.IndexOf('#', StringComparison.Ordinal);
+        var fragment = fragmentIndex < 0 ? string.Empty : uri[fragmentIndex..];
+        var resource = fragmentIndex < 0 ? uri : uri[..fragmentIndex];
+        var separator = resource.Contains('?', StringComparison.Ordinal) ? '&' : '?';
+        return resource + separator + query + fragment;
     }
 }

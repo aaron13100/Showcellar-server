@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-04.
 #nullable disable
 
 using System;
@@ -123,6 +124,12 @@ namespace MediaBrowser.Controller.Session
         /// </summary>
         /// <value>The last playback check in.</value>
         public DateTime LastPlaybackCheckIn { get; set; }
+
+        /// <summary>
+        /// Gets how recently a playing client must have checked in to still count as watching.
+        /// A client that went away without reporting a stop stops counting after this long.
+        /// </summary>
+        public static TimeSpan PlaybackCheckInWindow { get; } = TimeSpan.FromMinutes(3);
 
         /// <summary>
         /// Gets or sets the last paused date.
@@ -300,6 +307,19 @@ namespace MediaBrowser.Controller.Session
         /// <value>The supported commands.</value>
         public IReadOnlyList<GeneralCommandType> SupportedCommands
             => Capabilities is null ? [] : Capabilities.SupportedCommands;
+
+        /// <summary>
+        /// Tells whether someone is watching in this session at <paramref name="utcNow"/>: an item is
+        /// loaded, it is not paused, and the client has checked in within <see cref="PlaybackCheckInWindow"/>
+        /// (a client that has not checked in yet counts as watching). Background work that reads media
+        /// files asks this before it touches the disk, so it stays out of the way of playback.
+        /// </summary>
+        /// <param name="utcNow">The current UTC time.</param>
+        /// <returns><c>true</c> while playback is in progress; otherwise, <c>false</c>.</returns>
+        public bool IsPlaybackActive(DateTime utcNow)
+            => NowPlayingItem is not null
+                && PlayState?.IsPaused != true
+                && (LastPlaybackCheckIn == default || LastPlaybackCheckIn >= utcNow - PlaybackCheckInWindow);
 
         /// <summary>
         /// Ensures a controller of type exists.

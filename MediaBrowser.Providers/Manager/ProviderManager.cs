@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-20, 2026-12-24.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -166,7 +167,7 @@ namespace MediaBrowser.Providers.Manager
         }
 
         /// <inheritdoc/>
-        public Task<ItemUpdateType> RefreshSingleItem(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken)
+        public async Task<ItemUpdateType> RefreshSingleItem(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken)
         {
             var type = item.GetType();
 
@@ -176,10 +177,10 @@ namespace MediaBrowser.Providers.Manager
             if (service is null)
             {
                 _logger.LogError("Unable to find a metadata service for item of type {TypeName}", type.Name);
-                return Task.FromResult(ItemUpdateType.None);
+                return ItemUpdateType.None;
             }
 
-            return service.RefreshMetadata(item, options, cancellationToken);
+            return await service.RefreshMetadata(item, options, cancellationToken).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
@@ -360,11 +361,7 @@ namespace MediaBrowser.Providers.Manager
 
                 return result.OrderByLanguageDescending(preferredLanguage);
             }
-            catch (OperationCanceledException)
-            {
-                return Enumerable.Empty<RemoteImageInfo>();
-            }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 _logger.LogError(ex, "{ProviderName} failed in GetImageInfos for type {ItemType} at {ItemPath}", provider.GetType().Name, item.GetType().Name, item.Path);
                 return Enumerable.Empty<RemoteImageInfo>();
@@ -968,7 +965,7 @@ namespace MediaBrowser.Providers.Manager
                     {
                         result.SearchProviderName = provider.Name;
 
-                        var existingMatch = resultList.FirstOrDefault(i => i.ProviderIds.Any(p => string.Equals(result.GetProviderId(p.Key), p.Value, StringComparison.OrdinalIgnoreCase)));
+                        var existingMatch = resultList.FirstOrDefault(i => IsSameTitle(i, result));
 
                         if (existingMatch is null)
                         {
@@ -997,6 +994,23 @@ namespace MediaBrowser.Providers.Manager
             }
 
             return resultList;
+        }
+
+        /// <summary>
+        /// Two results are one title when they share a provider id, unless TMDb or IMDb gives each its own id.
+        /// </summary>
+        private static bool IsSameTitle(RemoteSearchResult first, RemoteSearchResult second)
+        {
+            return first.ProviderIds.Any(p => string.Equals(second.GetProviderId(p.Key), p.Value, StringComparison.OrdinalIgnoreCase))
+                && !HasConflictingId(first, second, MetadataProvider.Tmdb)
+                && !HasConflictingId(first, second, MetadataProvider.Imdb);
+        }
+
+        private static bool HasConflictingId(RemoteSearchResult first, RemoteSearchResult second, MetadataProvider provider)
+        {
+            return first.TryGetProviderId(provider, out var firstId)
+                && second.TryGetProviderId(provider, out var secondId)
+                && !string.Equals(firstId, secondId, StringComparison.OrdinalIgnoreCase);
         }
 
         private IEnumerable<IExternalId> GetExternalIds(IHasProviderIds item)

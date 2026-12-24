@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 using System;
 using System.IO;
 using System.Xml;
@@ -79,8 +80,8 @@ public class MigrateEncodingOptions : IMigrationRoutine
             tonemappingRange = parsedTonemappingRange;
         }
 
-        var encoderPreset = EncoderPreset.superfast;
-        if (Enum.TryParse<EncoderPreset>(oldConfig.TonemappingRange, true, out var parsedEncoderPreset))
+        var encoderPreset = EncoderPreset.auto;
+        if (Enum.TryParse<EncoderPreset>(oldConfig.EncoderPreset, true, out var parsedEncoderPreset))
         {
             encoderPreset = parsedEncoderPreset;
         }

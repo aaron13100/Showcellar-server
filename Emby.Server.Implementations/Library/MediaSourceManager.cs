@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-15, 2026-11-22, 2026-12-05, 2026-12-11, 2026-12-14, 2026-12-23.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -58,7 +59,7 @@ namespace Emby.Server.Implementations.Library
         private readonly IDirectoryService _directoryService;
         private readonly IMediaStreamRepository _mediaStreamRepository;
         private readonly IMediaAttachmentRepository _mediaAttachmentRepository;
-        private readonly ConcurrentDictionary<string, ILiveStream> _openStreams = new ConcurrentDictionary<string, ILiveStream>(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, OpenLiveStreamState> _openStreams = new ConcurrentDictionary<string, OpenLiveStreamState>(StringComparer.OrdinalIgnoreCase);
         private readonly AsyncNonKeyedLocker _liveStreamLocker = new(1);
         private readonly JsonSerializerOptions _jsonOptions = JsonDefaults.Options;
 
@@ -375,16 +376,57 @@ namespace Emby.Server.Implementations.Library
                 return await GetLiveStream(liveStreamId, cancellationToken).ConfigureAwait(false);
             }
 
-            var sources = await GetPlaybackMediaSources(item, null, false, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
+            return await GetMediaSource(item, mediaSourceId, liveStreamId, enablePathSubstitution, null, cancellationToken).ConfigureAwait(false);
+        }
 
-            return sources.FirstOrDefault(i => string.Equals(i.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase));
+        public async Task<MediaSourceInfo> GetMediaSource(BaseItem item, string mediaSourceId, string liveStreamId, bool enablePathSubstitution, User user, CancellationToken cancellationToken)
+        {
+            if (!string.IsNullOrEmpty(liveStreamId))
+            {
+                var result = await GetLiveStreamWithDirectStreamProvider(
+                    liveStreamId,
+                    item,
+                    mediaSourceId,
+                    user,
+                    cancellationToken).ConfigureAwait(false);
+                return result.Item1;
+            }
+
+            var sources = await GetPlaybackMediaSources(item, user, false, enablePathSubstitution, cancellationToken).ConfigureAwait(false);
+
+            var selected = string.IsNullOrEmpty(mediaSourceId)
+                ? sources.FirstOrDefault()
+                : sources.FirstOrDefault(i => string.Equals(i.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase));
+            if (selected is null && item is Video video && Guid.TryParse(mediaSourceId, out var requestedId))
+            {
+                // Source-list deduplication must not invalidate an issued source
+                // ID. Only an explicit version of this same file can use it.
+                var requested = video.GetAllVersions().FirstOrDefault(version => version.Id.Equals(requestedId));
+                if (requested is not null && !string.IsNullOrEmpty(requested.Path))
+                {
+                    selected = sources.FirstOrDefault(source => source.Protocol == MediaProtocol.File
+                        && string.Equals(source.Path, requested.Path, StringComparison.Ordinal));
+                    if (selected is not null)
+                    {
+                        selected.Id = mediaSourceId;
+                    }
+                }
+            }
+
+            return selected;
         }
 
         public IReadOnlyList<MediaSourceInfo> GetStaticMediaSources(BaseItem item, bool enablePathSubstitution, User user = null)
         {
             ArgumentNullException.ThrowIfNull(item);
 
-            var hasMediaSources = (IHasMediaSources)item;
+            // Clients can ask for the sources of an item that has none (a container queued by mistake).
+            if (item is not IHasMediaSources hasMediaSources)
+            {
+                throw new ArgumentException(
+                    string.Format(CultureInfo.InvariantCulture, "{0} {1} has no media sources and cannot be played.", item.GetType().Name, item.Id),
+                    nameof(item));
+            }
 
             var sources = hasMediaSources.GetMediaSources(enablePathSubstitution);
 
@@ -412,6 +454,15 @@ namespace Emby.Server.Implementations.Library
                 }
 
                 sources = SetAlternateVersionResumeStates(item, sources, user);
+            }
+
+            if (item is Video)
+            {
+                // Preserve the requested or most recently resumed record's
+                // source after normal authorization and resume ordering.
+                var paths = new HashSet<string>(StringComparer.Ordinal);
+                sources = sources.Where(source => source.Protocol != MediaProtocol.File
+                    || string.IsNullOrEmpty(source.Path) || paths.Add(source.Path)).ToArray();
             }
 
             return sources;
@@ -468,6 +519,7 @@ namespace Emby.Server.Implementations.Library
             return sources;
         }
 
+        // A preference may be a comma-separated list, most wanted language first.
         private IReadOnlyList<string> NormalizeLanguage(string language)
         {
             if (string.IsNullOrEmpty(language))
@@ -475,6 +527,14 @@ namespace Emby.Server.Implementations.Library
                 return [];
             }
 
+            return language.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .SelectMany(NormalizeSingleLanguage)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private IReadOnlyList<string> NormalizeSingleLanguage(string language)
+        {
             var culture = _localizationManager.FindLanguageInfo(language);
             if (culture is not null)
             {
@@ -484,7 +544,7 @@ namespace Emby.Server.Implementations.Library
             return [language];
         }
 
-        private void SetDefaultSubtitleStreamIndex(MediaSourceInfo source, UserItemData userData, User user, bool allowRememberingSelection)
+        private void SetDefaultSubtitleStreamIndex(MediaSourceInfo source, UserItemData userData, User user, bool allowRememberingSelection, string originalLanguage)
         {
             if (userData is not null
                 && userData.SubtitleStreamIndex.HasValue
@@ -508,13 +568,20 @@ namespace Emby.Server.Implementations.Library
                 ? null
                 : source.MediaStreams.Where(i => i.Type == MediaStreamType.Audio && i.Index == defaultAudioIndex).Select(i => i.Language).FirstOrDefault();
 
+            // Untagged audio is taken to speak the title's own language.
+            var spokenLanguage = MediaStreamSelector.IsLanguageUndefined(audioLanguage) ? originalLanguage : audioLanguage;
+
+            // Containers say "fre" or "ger" where sidecar files are tagged "fra" or "deu", so keep every spelling.
+            var spokenLanguages = string.IsNullOrEmpty(spokenLanguage) ? [] : NormalizeSingleLanguage(spokenLanguage);
+
             source.DefaultSubtitleStreamIndex = MediaStreamSelector.GetDefaultSubtitleStreamIndex(
                 source.MediaStreams,
                 preferredSubs,
                 user.SubtitleMode,
-                audioLanguage);
+                spokenLanguages);
 
-            MediaStreamSelector.SetSubtitleStreamScores(source.MediaStreams, preferredSubs, user.SubtitleMode, audioLanguage);
+            MediaStreamSelector.SetSubtitleStreamScores(
+                source.MediaStreams, preferredSubs, user.SubtitleMode, spokenLanguages.Count == 0 ? null : spokenLanguages[0]);
         }
 
         private void SetDefaultAudioStreamIndex(MediaSourceInfo source, UserItemData userData, User user, bool allowRememberingSelection, string originalLanguage)
@@ -590,7 +657,7 @@ namespace Emby.Server.Implementations.Library
                 var originalLanguage = item?.GetInheritedOriginalLanguage();
 
                 SetDefaultAudioStreamIndex(source, userData, user, allowRememberingSelection, originalLanguage);
-                SetDefaultSubtitleStreamIndex(source, userData, user, allowRememberingSelection);
+                SetDefaultSubtitleStreamIndex(source, userData, user, allowRememberingSelection, originalLanguage);
             }
             else if (mediaType == MediaType.Audio)
             {
@@ -636,11 +703,24 @@ namespace Emby.Server.Implementations.Library
             MediaSourceInfo mediaSource;
             ILiveStream liveStream;
 
+            BaseItem item = null;
+            if (!request.ItemId.IsEmpty())
+            {
+                var user = request.UserId.IsEmpty() ? null : _userManager.GetUserById(request.UserId);
+                item = _libraryManager.GetItemById<BaseItem>(request.ItemId, user)
+                    ?? throw new ResourceNotFoundException();
+                var permittedSources = await GetPlaybackMediaSources(item, user, false, false, cancellationToken).ConfigureAwait(false);
+                if (!permittedSources.Any(i => string.Equals(i.OpenToken, request.OpenToken, StringComparison.Ordinal)))
+                {
+                    throw new ResourceNotFoundException();
+                }
+            }
+
             using (await _liveStreamLocker.LockAsync(cancellationToken).ConfigureAwait(false))
             {
                 var (provider, keyId) = GetProvider(request.OpenToken);
 
-                var currentLiveStreams = _openStreams.Values.ToList();
+                var currentLiveStreams = _openStreams.Values.Select(i => i.Stream).ToList();
 
                 liveStream = await provider.OpenMediaSource(keyId, currentLiveStreams, cancellationToken).ConfigureAwait(false);
 
@@ -654,7 +734,13 @@ namespace Emby.Server.Implementations.Library
 
                 SetKeyProperties(provider, mediaSource);
 
-                _openStreams[mediaSource.LiveStreamId] = liveStream;
+                var verifiedIds = item is null ? ImmutableHashSet<Guid>.Empty : ImmutableHashSet<Guid>.Empty.Add(item.Id);
+                _openStreams.AddOrUpdate(
+                    mediaSource.LiveStreamId,
+                    _ => new OpenLiveStreamState(liveStream, verifiedIds),
+                    (_, existing) => ReferenceEquals(existing.Stream, liveStream)
+                        ? new OpenLiveStreamState(liveStream, existing.VerifiedItemIds.Union(verifiedIds))
+                        : new OpenLiveStreamState(liveStream, verifiedIds));
             }
 
             try
@@ -687,10 +773,10 @@ namespace Emby.Server.Implementations.Library
             if (!request.UserId.IsEmpty())
             {
                 var user = _userManager.GetUserById(request.UserId);
-                var item = request.ItemId.IsEmpty()
+                var openedItem = request.ItemId.IsEmpty()
                     ? null
                     : _libraryManager.GetItemById(request.ItemId);
-                SetDefaultAudioAndSubtitleStreamIndices(item, clone, user);
+                SetDefaultAudioAndSubtitleStreamIndices(openedItem, clone, user);
             }
 
             return new Tuple<LiveStreamResponse, IDirectStreamProvider>(new LiveStreamResponse(clone), liveStream as IDirectStreamProvider);
@@ -943,13 +1029,47 @@ namespace Emby.Server.Implementations.Library
             return Task.FromResult<Tuple<MediaSourceInfo, IDirectStreamProvider>>(new Tuple<MediaSourceInfo, IDirectStreamProvider>(info.MediaSource, info as IDirectStreamProvider));
         }
 
+        public async Task<Tuple<MediaSourceInfo, IDirectStreamProvider>> GetLiveStreamWithDirectStreamProvider(
+            string id,
+            BaseItem item,
+            string mediaSourceId,
+            User user,
+            CancellationToken cancellationToken)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(id);
+            ArgumentNullException.ThrowIfNull(item);
+
+            if (!string.IsNullOrEmpty(mediaSourceId))
+            {
+                var permittedSource = await GetMediaSource(
+                    item,
+                    mediaSourceId,
+                    null,
+                    enablePathSubstitution: false,
+                    user,
+                    cancellationToken).ConfigureAwait(false);
+                if (permittedSource is null)
+                {
+                    return new Tuple<MediaSourceInfo, IDirectStreamProvider>(null, null);
+                }
+            }
+
+            if (!_openStreams.TryGetValue(id, out var state) || !state.VerifiedItemIds.Contains(item.Id))
+            {
+                return new Tuple<MediaSourceInfo, IDirectStreamProvider>(null, null);
+            }
+
+            var stream = state.Stream;
+            return new Tuple<MediaSourceInfo, IDirectStreamProvider>(stream.MediaSource, stream as IDirectStreamProvider);
+        }
+
         public ILiveStream GetLiveStreamInfo(string id)
         {
             ArgumentException.ThrowIfNullOrEmpty(id);
 
-            if (_openStreams.TryGetValue(id, out ILiveStream info))
+            if (_openStreams.TryGetValue(id, out OpenLiveStreamState info))
             {
-                return info;
+                return info.Stream;
             }
 
             return null;
@@ -958,7 +1078,7 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public ILiveStream GetLiveStreamInfoByUniqueId(string uniqueId)
         {
-            return _openStreams.Values.FirstOrDefault(stream => string.Equals(uniqueId, stream?.UniqueId, StringComparison.OrdinalIgnoreCase));
+            return _openStreams.Values.Select(i => i.Stream).FirstOrDefault(stream => string.Equals(uniqueId, stream?.UniqueId, StringComparison.OrdinalIgnoreCase));
         }
 
         public async Task<MediaSourceInfo> GetLiveStream(string id, CancellationToken cancellationToken)
@@ -999,8 +1119,9 @@ namespace Emby.Server.Implementations.Library
 
             using (await _liveStreamLocker.LockAsync().ConfigureAwait(false))
             {
-                if (_openStreams.TryGetValue(id, out ILiveStream liveStream))
+                if (_openStreams.TryGetValue(id, out OpenLiveStreamState openLiveStream))
                 {
+                    var liveStream = openLiveStream.Stream;
                     liveStream.ConsumerCount--;
 
                     _logger.LogInformation("Live stream {0} consumer count is now {1}", liveStream.OriginalStreamId, liveStream.ConsumerCount);
@@ -1055,5 +1176,7 @@ namespace Emby.Server.Implementations.Library
                 _liveStreamLocker.Dispose();
             }
         }
+
+        private sealed record OpenLiveStreamState(ILiveStream Stream, ImmutableHashSet<Guid> VerifiedItemIds);
     }
 }

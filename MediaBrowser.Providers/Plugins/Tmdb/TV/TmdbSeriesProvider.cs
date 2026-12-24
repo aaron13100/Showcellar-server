@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-29, 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -14,6 +15,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Providers;
+using Microsoft.Extensions.Logging;
 using TMDbLib.Objects.Find;
 using TMDbLib.Objects.Search;
 using TMDbLib.Objects.TvShows;
@@ -28,6 +30,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILibraryManager _libraryManager;
         private readonly TmdbClientManager _tmdbClientManager;
+        private readonly ILogger<TmdbSeriesProvider> _logger;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TmdbSeriesProvider"/> class.
@@ -35,14 +38,17 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
         /// <param name="libraryManager">The <see cref="ILibraryManager"/>.</param>
         /// <param name="httpClientFactory">The <see cref="IHttpClientFactory"/>.</param>
         /// <param name="tmdbClientManager">The <see cref="TmdbClientManager"/>.</param>
+        /// <param name="logger">The logger.</param>
         public TmdbSeriesProvider(
             ILibraryManager libraryManager,
             IHttpClientFactory httpClientFactory,
-            TmdbClientManager tmdbClientManager)
+            TmdbClientManager tmdbClientManager,
+            ILogger<TmdbSeriesProvider> logger)
         {
             _libraryManager = libraryManager;
             _httpClientFactory = httpClientFactory;
             _tmdbClientManager = tmdbClientManager;
+            _logger = logger;
         }
 
         /// <inheritdoc />
@@ -57,7 +63,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
             if (searchInfo.TryGetProviderId(MetadataProvider.Tmdb, out var tmdbId))
             {
                 var series = await _tmdbClientManager
-                    .GetSeriesAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), searchInfo.MetadataLanguage, searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode, cancellationToken)
+                    .GetSeriesAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), searchInfo.MetadataLanguage, TmdbUtils.GetImageLanguagesParam(searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode), searchInfo.MetadataCountryCode, cancellationToken)
                     .ConfigureAwait(false);
 
                 if (series is not null)
@@ -110,7 +116,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
                 }
             }
 
-            var tvSearchResults = await _tmdbClientManager.SearchSeriesAsync(searchInfo.Name, searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode, cancellationToken: cancellationToken)
+            var tvSearchResults = await _tmdbClientManager.SearchSeriesAsync(searchInfo.Name, searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode, searchInfo.Year ?? 0, cancellationToken)
                 .ConfigureAwait(false);
             if (tvSearchResults is null)
             {
@@ -123,7 +129,35 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
                 remoteResults[i] = MapSearchTvToRemoteSearchResult(tvSearchResults[i]);
             }
 
+            await Task.WhenAll(remoteResults.Select(result => AddImdbIdAsync(result, searchInfo, cancellationToken))).ConfigureAwait(false);
+
             return remoteResults;
+        }
+
+        /// <summary>
+        /// Adds the IMDb id that TMDb leaves out of its search results, so the same show found by another provider is recognised.
+        /// </summary>
+        private async Task AddImdbIdAsync(RemoteSearchResult result, SeriesInfo searchInfo, CancellationToken cancellationToken)
+        {
+            var tmdbId = result.GetProviderId(MetadataProvider.Tmdb)!;
+            try
+            {
+                var series = await _tmdbClientManager
+                    .GetSeriesAsync(
+                        int.Parse(tmdbId, CultureInfo.InvariantCulture),
+                        searchInfo.MetadataLanguage,
+                        TmdbUtils.GetImageLanguagesParam(searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode),
+                        searchInfo.MetadataCountryCode,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                result.TrySetProviderId(MetadataProvider.Imdb, series?.ExternalIds?.ImdbId);
+            }
+#pragma warning disable CA1031 // The show stays a valid choice without its IMDb id, and one failure must not drop the others.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                _logger.LogWarning(ex, "Could not read the IMDb id of TMDb series {TmdbId}", tmdbId);
+            }
         }
 
         private RemoteSearchResult MapTvShowToRemoteSearchResult(TvShow series)

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-13.
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -6,6 +7,8 @@ using System.Threading;
 using Jellyfin.Database.Implementations;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Globalization;
@@ -36,16 +39,50 @@ public class MediaStreamRepository : IMediaStreamRepository
     }
 
     /// <inheritdoc />
-    public void SaveMediaStreams(Guid id, IReadOnlyList<MediaStream> streams, CancellationToken cancellationToken)
+    public void SaveMediaStreams(BaseItem item, IReadOnlyList<MediaStream> streams, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(item);
+
+        var id = item.Id;
         using var context = _dbProvider.CreateDbContext();
         using var transaction = context.Database.BeginTransaction();
 
+        var stored = context.MediaStreamInfos.AsNoTracking().Where(e => e.ItemId.Equals(id)).AsEnumerable().Select(Map).ToArray();
+        var replacements = streams.Select(f => Map(f, id)).ToArray();
+        // Both lists are compared as read back from storage, so a value storage normalizes is not seen as a change.
+        var choicesMoved = CarryRememberedTracks(context, id, stored, replacements.Select(Map).ToArray());
+
         context.MediaStreamInfos.Where(e => e.ItemId.Equals(id)).ExecuteDelete();
-        context.MediaStreamInfos.AddRange(streams.Select(f => Map(f, id)));
+        context.MediaStreamInfos.AddRange(replacements);
         context.SaveChanges();
 
         transaction.Commit();
+
+        if (choicesMoved)
+        {
+            item.UserData = context.UserData.AsNoTracking().Where(e => e.ItemId.Equals(id)).ToArray();
+        }
+    }
+
+    private static bool CarryRememberedTracks(JellyfinDbContext context, Guid itemId, MediaStream[] before, MediaStream[] after)
+    {
+        var rows = context.UserData
+            .Where(e => e.ItemId.Equals(itemId) && (e.AudioStreamIndex != null || e.SubtitleStreamIndex != null))
+            .ToArray();
+        var moved = false;
+        foreach (var row in rows)
+        {
+            var audio = Carry(row.AudioStreamIndex, MediaStreamType.Audio);
+            var subtitle = Carry(row.SubtitleStreamIndex, MediaStreamType.Subtitle);
+            moved |= audio != row.AudioStreamIndex || subtitle != row.SubtitleStreamIndex;
+            row.AudioStreamIndex = audio;
+            row.SubtitleStreamIndex = subtitle;
+        }
+
+        return moved;
+
+        int? Carry(int? index, MediaStreamType type)
+            => index is null ? null : StreamTrackIdentity.FindSameTrack(before, after, type, index.Value);
     }
 
     /// <inheritdoc />

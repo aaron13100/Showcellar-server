@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-12, 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -80,7 +81,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -128,7 +129,7 @@ public class UserLibraryController : BaseJellyfinApiController
     public ActionResult<BaseItemDto> GetRootFolder([FromQuery] Guid? userId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -167,7 +168,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -219,7 +220,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -267,7 +268,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -315,7 +316,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -365,7 +366,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromQuery] bool? likes)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -414,7 +415,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -464,7 +465,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromRoute, Required] Guid itemId)
     {
         userId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(userId.Value);
+        var user = _userManager.GetUserOrDefault(userId.Value);
         if (user is null)
         {
             return NotFound();
@@ -534,7 +535,7 @@ public class UserLibraryController : BaseJellyfinApiController
         [FromQuery] bool groupItems = true)
     {
         var requestUserId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -673,10 +674,9 @@ public class UserLibraryController : BaseJellyfinApiController
 
         if (data is not null)
         {
-            // Set favorite status
-            data.IsFavorite = isFavorite;
-
-            _userDataRepository.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserRating, CancellationToken.None);
+            // A favorite request changes only favorite status, even if another request updates playback or rating.
+            var update = new UpdateUserItemDataDto { IsFavorite = isFavorite };
+            _userDataRepository.SaveUserData(user, item, update, UserDataSaveReason.UpdateUserRating);
         }
 
         return _userDataRepository.GetUserDataDto(item, user)!;
@@ -695,9 +695,9 @@ public class UserLibraryController : BaseJellyfinApiController
 
         if (data is not null)
         {
-            data.Likes = likes;
-
-            _userDataRepository.SaveUserData(user, item, data, UserDataSaveReason.UpdateUserRating, CancellationToken.None);
+            // The partial DTO treats null as omitted, so the delete endpoint must request clearing explicitly.
+            var update = new UpdateUserItemDataDto { Likes = likes, ClearRating = !likes.HasValue };
+            _userDataRepository.SaveUserData(user, item, update, UserDataSaveReason.UpdateUserRating);
         }
 
         return _userDataRepository.GetUserDataDto(item, user);

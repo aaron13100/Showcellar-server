@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 #nullable disable
 
 using System;
@@ -32,6 +33,12 @@ namespace MediaBrowser.Controller.SyncPlay
         /// </summary>
         /// <value>The maximum offset error accepted, in milliseconds.</value>
         long MaxPlaybackOffset { get; }
+
+        /// <summary>
+        /// Gets the maximum offset accepted for a session catching up after buffering, in milliseconds.
+        /// </summary>
+        /// <value>The maximum catch-up offset, in milliseconds.</value>
+        long MaxCatchUpOffset => 60000;
 
         /// <summary>
         /// Gets the group identifier.

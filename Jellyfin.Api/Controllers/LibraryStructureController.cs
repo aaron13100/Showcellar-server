@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-15, 2026-12-23.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -10,10 +11,15 @@ using Jellyfin.Api.Extensions;
 using Jellyfin.Api.Helpers;
 using Jellyfin.Api.ModelBinders;
 using Jellyfin.Api.Models.LibraryStructureDto;
+using Jellyfin.Data;
+using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Database.Implementations.Enums;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Entities;
@@ -33,6 +39,7 @@ public class LibraryStructureController : BaseJellyfinApiController
     private readonly IServerApplicationPaths _appPaths;
     private readonly ILibraryManager _libraryManager;
     private readonly ILibraryMonitor _libraryMonitor;
+    private readonly IUserManager _userManager;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LibraryStructureController"/> class.
@@ -40,14 +47,17 @@ public class LibraryStructureController : BaseJellyfinApiController
     /// <param name="serverConfigurationManager">Instance of <see cref="IServerConfigurationManager"/> interface.</param>
     /// <param name="libraryManager">Instance of <see cref="ILibraryManager"/> interface.</param>
     /// <param name="libraryMonitor">Instance of <see cref="ILibraryMonitor"/> interface.</param>
+    /// <param name="userManager">Instance of <see cref="IUserManager"/> interface.</param>
     public LibraryStructureController(
         IServerConfigurationManager serverConfigurationManager,
         ILibraryManager libraryManager,
-        ILibraryMonitor libraryMonitor)
+        ILibraryMonitor libraryMonitor,
+        IUserManager userManager)
     {
         _appPaths = serverConfigurationManager.ApplicationPaths;
         _libraryManager = libraryManager;
         _libraryMonitor = libraryMonitor;
+        _userManager = userManager;
     }
 
     /// <summary>
@@ -130,7 +140,7 @@ public class LibraryStructureController : BaseJellyfinApiController
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public ActionResult RenameVirtualFolder(
+    public async Task<ActionResult> RenameVirtualFolder(
         [FromQuery] string? name,
         [FromQuery] string? newName,
         [FromQuery] bool refreshLibrary = false)
@@ -147,10 +157,14 @@ public class LibraryStructureController : BaseJellyfinApiController
 
         var rootFolderPath = _appPaths.DefaultUserViewsPath;
 
-        var currentPath = Path.Combine(rootFolderPath, name);
-        var newPath = Path.Combine(rootFolderPath, newName);
+        var newPath = FileSystemHelper.GetChildPath(rootFolderPath, newName);
+        if (newPath is null)
+        {
+            return BadRequest("The new name is not a valid library name.");
+        }
 
-        if (!Directory.Exists(currentPath))
+        var currentPath = FileSystemHelper.GetChildPath(rootFolderPath, name);
+        if (currentPath is null || !Directory.Exists(currentPath))
         {
             return NotFound("The media collection does not exist.");
         }
@@ -159,6 +173,14 @@ public class LibraryStructureController : BaseJellyfinApiController
         {
             return Conflict($"The media library already exists at {newPath}.");
         }
+
+        var oldLibrary = _libraryManager.GetUserRootFolder().Children
+            .OfType<CollectionFolder>()
+            .FirstOrDefault(f => string.Equals(f.Path, currentPath, StringComparison.OrdinalIgnoreCase));
+        // Use the stored ID when possible. The case sensitivity setting may have changed since the library was created.
+        var oldLibraryId = oldLibrary?.Id ?? _libraryManager.GetNewItemId(currentPath, typeof(CollectionFolder));
+        var oldLibraryName = oldLibrary?.Name ?? Path.GetFileName(currentPath);
+        var newLibraryId = _libraryManager.GetNewItemId(newPath, typeof(CollectionFolder));
 
         _libraryMonitor.Stop();
 
@@ -175,12 +197,19 @@ public class LibraryStructureController : BaseJellyfinApiController
             }
 
             Directory.Move(currentPath, newPath);
+
+            await ReplaceLibraryIdInUserPreferencesAsync(
+                oldLibraryId,
+                newLibraryId,
+                oldLibraryName,
+                Path.GetFileName(newPath),
+                oldLibrary?.CollectionType).ConfigureAwait(false);
         }
         finally
         {
             CollectionFolder.OnCollectionFolderChange();
 
-            Task.Run(async () =>
+            _ = Task.Run(async () =>
             {
                 // No need to start if scanning the library because it will handle it
                 if (refreshLibrary)
@@ -216,6 +245,100 @@ public class LibraryStructureController : BaseJellyfinApiController
         }
 
         return NoContent();
+    }
+
+    private async Task ReplaceLibraryIdInUserPreferencesAsync(
+        Guid oldId,
+        Guid newId,
+        string oldName,
+        string newName,
+        CollectionType? viewType)
+    {
+        var shadowView = (
+            Old: _libraryManager.GetShadowViewId(oldName, oldId, viewType),
+            New: _libraryManager.GetShadowViewId(newName, newId, viewType));
+
+        if (oldId.Equals(newId) && shadowView.Old.Equals(shadowView.New))
+        {
+            return;
+        }
+
+        PreferenceKind[] libraryPreferences =
+        [
+            PreferenceKind.EnabledFolders,
+            PreferenceKind.BlockedMediaFolders,
+            PreferenceKind.EnableContentDeletionFromFolders,
+            PreferenceKind.LatestItemExcludes,
+            PreferenceKind.MyMediaExcludes,
+            PreferenceKind.GroupedFolders,
+            PreferenceKind.OrderedViews
+        ];
+
+        // These lists hold what the "My Media" row shows, which includes the views built from a library.
+        PreferenceKind[] viewPreferences = [PreferenceKind.MyMediaExcludes, PreferenceKind.OrderedViews];
+
+        foreach (var user in _userManager.GetUsers())
+        {
+            var libraryMap = new Dictionary<Guid, Guid> { [oldId] = newId };
+            var viewMap = new Dictionary<Guid, Guid>(libraryMap)
+            {
+                [shadowView.Old] = shadowView.New,
+                [_libraryManager.GetNamedViewId(user, oldName, oldId, viewType)] = _libraryManager.GetNamedViewId(user, newName, newId, viewType)
+            };
+
+            var changed = false;
+
+            foreach (var kind in libraryPreferences)
+            {
+                changed |= ReplaceIds(user, kind, viewPreferences.Contains(kind) ? viewMap : libraryMap);
+            }
+
+            if (changed)
+            {
+                await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool ReplaceIds(User user, PreferenceKind kind, Dictionary<Guid, Guid> map)
+    {
+        var values = user.GetPreference(kind);
+        var rewritten = new List<string>(values.Length);
+        var seen = new HashSet<Guid>();
+        var touched = false;
+
+        foreach (var value in values)
+        {
+            // Clients write these in both the dashed and the plain form, so compare them parsed.
+            if (!Guid.TryParse(value, out var parsed))
+            {
+                rewritten.Add(value);
+                continue;
+            }
+
+            var isReplaced = map.TryGetValue(parsed, out var replacement) && !replacement.Equals(parsed);
+            if (isReplaced)
+            {
+                parsed = replacement;
+                touched = true;
+            }
+
+            if (!seen.Add(parsed))
+            {
+                touched = true;
+                continue;
+            }
+
+            var format = value.Contains('-', StringComparison.Ordinal) ? "D" : "N";
+            rewritten.Add(isReplaced ? parsed.ToString(format, CultureInfo.InvariantCulture) : value);
+        }
+
+        if (touched)
+        {
+            user.SetPreference(kind, rewritten.ToArray());
+        }
+
+        return touched;
     }
 
     /// <summary>

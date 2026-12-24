@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
 #pragma warning disable CA1826 // Do not use Enumerable methods on indexable collections
 
 using System;
@@ -42,7 +43,21 @@ public class CacheDecorator : IKeyframeExtractor
     /// <inheritdoc />
     public bool TryExtractKeyframes(Guid itemId, string filePath, [NotNullWhen(true)] out KeyframeData? keyframeData)
     {
-        keyframeData = _keyframeRepository.GetKeyframeData(itemId).FirstOrDefault();
+        try
+        {
+            keyframeData = _keyframeRepository.GetKeyframeData(itemId).FirstOrDefault();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(
+                exception,
+                "Failed to read cached keyframes for item {ItemId} at {FilePath}",
+                itemId,
+                filePath);
+            keyframeData = null;
+            return false;
+        }
+
         if (keyframeData is null)
         {
             if (!_keyframeExtractor.TryExtractKeyframes(itemId, filePath, out var result))
@@ -53,7 +68,20 @@ public class CacheDecorator : IKeyframeExtractor
 
             _logger.LogDebug("Successfully extracted keyframes using {ExtractorName}", _keyframeExtractorName);
             keyframeData = result;
-            _keyframeRepository.SaveKeyframeDataAsync(itemId, keyframeData, CancellationToken.None).GetAwaiter().GetResult();
+            try
+            {
+                _keyframeRepository.SaveKeyframeDataAsync(itemId, keyframeData, CancellationToken.None).GetAwaiter().GetResult();
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(
+                    exception,
+                    "Failed to save cached keyframes for item {ItemId} at {FilePath}",
+                    itemId,
+                    filePath);
+                keyframeData = null;
+                return false;
+            }
         }
 
         return true;

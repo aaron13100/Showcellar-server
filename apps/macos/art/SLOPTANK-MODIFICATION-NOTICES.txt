@@ -1,0 +1,8 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-24.
+# Scope: exact same-directory paths only.
+# Columns: path<TAB>change-dates<TAB>git-mode<TAB>sha256
+AppIcon.icns	2026-12-24	100644	f904fea301bba8ff574e98bf42899c4db6f45233c1eceb1060d437474b26a74d
+MenuBarTemplate.png	2026-12-24	100644	b17371a9b8eeef5e96bc3eab8aad2ef1e362cabc7509505a1983a1b68c6a6397
+MenuBarTemplate@2x.png	2026-12-24	100644	288f8a9bdf75e79809f556b4db3f7ab325e4e3db5fdc7e4089bf0680b624a012
+dmg-background.tiff	2026-12-24	100644	bd4d4209e7f55314a9b7227bbc3d261a326ef3bcc86a2a8aa07e06339cac5eec
+dmg-window.dsstore	2026-12-24	100644	53bfa41965a623931414b9c50ff948e15aa3dadaedb92898b29d5e740bb4300b

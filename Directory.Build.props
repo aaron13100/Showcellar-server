@@ -1,8 +1,11 @@
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15. -->
 <Project>
   <!-- Sets defaults for all projects in the repo -->
 
   <PropertyGroup>
     <Nullable>enable</Nullable>
+    <!-- SlopTank does not publish its internal server assemblies as NuGet SDK packages. -->
+    <IsPackable>false</IsPackable>
   </PropertyGroup>
 
   <PropertyGroup>

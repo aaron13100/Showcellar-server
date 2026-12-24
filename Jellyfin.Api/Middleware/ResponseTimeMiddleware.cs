@@ -1,10 +1,10 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
 using System.Diagnostics;
 using System.Globalization;
 using System.Threading.Tasks;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Configuration;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.Extensions;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Api.Middleware;
@@ -48,11 +48,13 @@ public class ResponseTimeMiddleware
         {
             var responseTime = Stopwatch.GetElapsedTime(startTimestamp);
             var responseTimeMs = responseTime.TotalMilliseconds;
-            if (enableWarning && responseTimeMs > warningThreshold && _logger.IsEnabled(LogLevel.Debug))
+            if (enableWarning && responseTimeMs > warningThreshold && _logger.IsEnabled(LogLevel.Warning))
             {
-                _logger.LogDebug(
-                    "Slow HTTP Response from {Url} to {RemoteIP} in {Elapsed:g} with Status Code {StatusCode}",
-                    context.Request.GetDisplayUrl(),
+                // Method and path only: the query string carries api_key and tokens (stream URLs), which must never reach the log.
+                _logger.LogWarning(
+                    "Slow HTTP Response from {Method} {Path} to {RemoteIP} in {Elapsed:g} with Status Code {StatusCode}",
+                    context.Request.Method,
+                    context.Request.Path.Value,
                     context.GetNormalizedRemoteIP(),
                     responseTime,
                     context.Response.StatusCode);

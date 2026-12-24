@@ -1,3 +1,4 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-09-09, 2026-10-10, 2026-10-14, 2026-10-31, 2026-11-03, 2026-11-15, 2026-12-21.
 .directory
 
 #################
@@ -292,6 +293,7 @@ dotnet/
 /private-tests/
 /sloptank-tests/
 /hidden-tests/
+/tests-private-*/
 /private/
 # PB-002 Private-marked test files
 *.private.test.*
@@ -350,7 +352,8 @@ id_ed25519.pub
 **/fixtures/private/
 *.expected.private.*
 # PB-009 Ops tools tree root
-/tools/
+!/tools/
+/tools/*
 # Allowlisted placeholders (must stay committable)
 !.env.example
 !.env.sample

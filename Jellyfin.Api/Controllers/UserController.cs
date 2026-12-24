@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-19, 2026-10-09, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -130,7 +131,7 @@ public class UserController : BaseJellyfinApiController
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public ActionResult<UserDto> GetUserById([FromRoute, Required] Guid userId)
     {
-        var user = _userManager.GetUserById(userId);
+        var user = _userManager.GetUserOrDefault(userId);
 
         if (user is null)
         {
@@ -154,7 +155,7 @@ public class UserController : BaseJellyfinApiController
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult> DeleteUser([FromRoute, Required] Guid userId)
     {
-        var user = _userManager.GetUserById(userId);
+        var user = _userManager.GetUserOrDefault(userId);
         if (user is null)
         {
             return NotFound();
@@ -185,7 +186,7 @@ public class UserController : BaseJellyfinApiController
         [FromRoute, Required] Guid userId,
         [FromQuery, Required] string pw)
     {
-        var user = _userManager.GetUserById(userId);
+        var user = _userManager.GetUserOrDefault(userId);
 
         if (user is null)
         {
@@ -277,7 +278,7 @@ public class UserController : BaseJellyfinApiController
         [FromBody, Required] UpdateUserPassword request)
     {
         var requestUserId = userId ?? User.GetUserId();
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -358,7 +359,7 @@ public class UserController : BaseJellyfinApiController
         [FromBody, Required] UserDto updateUser)
     {
         var requestUserId = userId ?? User.GetUserId();
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -418,7 +419,7 @@ public class UserController : BaseJellyfinApiController
         [FromRoute, Required] Guid userId,
         [FromBody, Required] UserPolicy newPolicy)
     {
-        var user = _userManager.GetUserById(userId);
+        var user = _userManager.GetUserOrDefault(userId);
         if (user is null)
         {
             return NotFound();
@@ -473,7 +474,7 @@ public class UserController : BaseJellyfinApiController
         [FromBody, Required] UserConfiguration userConfig)
     {
         var requestUserId = userId ?? User.GetUserId();
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -519,13 +520,18 @@ public class UserController : BaseJellyfinApiController
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<ActionResult<UserDto>> CreateUserByName([FromBody, Required] CreateUserByName request)
     {
-        var newUser = await _userManager.CreateUserAsync(request.Name).ConfigureAwait(false);
-
-        // no need to authenticate password for new user
-        if (request.Password is not null)
-        {
-            await _userManager.ChangePassword(newUser.Id, request.Password).ConfigureAwait(false);
-        }
+        // A supplied password is sealed inside the creation transaction
+        // (provider routing, hash and row in one SaveChanges): the historical
+        // create-then-ChangePassword sequence left a real crash window in
+        // which the persisted row was passwordless and the default provider
+        // accepts an empty password against an empty stored hash.
+        var newUser = string.IsNullOrEmpty(request.Password)
+            ? await _userManager.CreateUserAsync(request.Name).ConfigureAwait(false)
+            : await _userManager.CreateUserAsync(
+                request.Name,
+                new ProvisionedUserCreationOptions(null, null, request.Password, null, null),
+                HttpContext.RequestAborted)
+                .ConfigureAwait(false);
 
         var result = _userManager.GetUserDto(newUser, HttpContext.GetNormalizedRemoteIP().ToString());
 

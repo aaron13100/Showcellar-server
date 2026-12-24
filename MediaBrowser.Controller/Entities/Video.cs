@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-04, 2026-11-15.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -262,10 +263,7 @@ namespace MediaBrowser.Controller.Entities
                 {
                     if (callstack.Contains(video.Id))
                     {
-                        // Count alternate versions using LibraryManager
-                        var linkedCount = LibraryManager.GetLinkedAlternateVersions(video).Count();
-                        var localCount = LibraryManager.GetLocalAlternateVersionIds(video).Count();
-                        return linkedCount + localCount + 1;
+                        return video.CountDistinctMediaFiles();
                     }
 
                     callstack.Add(video.Id);
@@ -273,10 +271,16 @@ namespace MediaBrowser.Controller.Entities
                 }
             }
 
-            // Count alternate versions using LibraryManager
-            var linkedVersionCount = LibraryManager.GetLinkedAlternateVersions(this).Count();
-            var localVersionCount = LibraryManager.GetLocalAlternateVersionIds(this).Count();
-            return linkedVersionCount + localVersionCount + 1;
+            return CountDistinctMediaFiles();
+        }
+
+        private int CountDistinctMediaFiles()
+        {
+            // Metadata aliases can retain several record IDs for one file.
+            // Keep those IDs for user data, but show the physical source once.
+            var paths = new HashSet<string>(StringComparer.Ordinal);
+            return GetAllItemsForMediaSources().Count(source =>
+                string.IsNullOrEmpty(source.Item.Path) || paths.Add(source.Item.Path));
         }
 
         /// <inheritdoc />
@@ -673,6 +677,12 @@ namespace MediaBrowser.Controller.Entities
                 video.OwnerId = Id;
                 LibraryManager.CreateItem(video, parentFolder);
                 newOptions.ForceSave = true;
+            }
+
+            if (!string.Equals(video.Path, path, StringComparison.Ordinal))
+            {
+                video.Path = path;
+                await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, cancellationToken).ConfigureAwait(false);
             }
 
             if (video.OwnerId.IsEmpty())

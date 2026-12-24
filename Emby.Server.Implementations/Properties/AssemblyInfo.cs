@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-21, 2026-09-08, 2026-09-09, 2026-10-02, 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-15.
 using System.Reflection;
 using System.Resources;
 using System.Runtime.CompilerServices;
@@ -9,13 +10,14 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("Emby.Server.Implementations")]
 [assembly: AssemblyDescription("")]
 [assembly: AssemblyConfiguration("")]
-[assembly: AssemblyCompany("Jellyfin Project")]
-[assembly: AssemblyProduct("Jellyfin Server")]
+[assembly: AssemblyCompany("SlopTank")]
+[assembly: AssemblyProduct("SlopTank Server")]
 [assembly: AssemblyCopyright("Copyright ©  2019 Jellyfin Contributors. Code released under the GNU General Public License")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]
 [assembly: NeutralResourcesLanguage("en")]
 [assembly: InternalsVisibleTo("Jellyfin.Server.Implementations.Tests")]
+[assembly: InternalsVisibleTo("Jellyfin.Server.Integration.Tests")]
 [assembly: InternalsVisibleTo("Emby.Server.Implementations.Fuzz")]
 
 // Setting ComVisible to false makes the types in this assembly not visible

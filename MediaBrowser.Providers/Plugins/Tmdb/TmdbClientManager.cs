@@ -1,6 +1,8 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-29, 2026-12-04, 2026-12-05.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Model.Dto;
@@ -33,15 +35,30 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
         /// </summary>
         /// <param name="memoryCache">An instance of <see cref="IMemoryCache"/>.</param>
         public TmdbClientManager(IMemoryCache memoryCache)
+            : this(memoryCache, CreateClient())
+        {
+        }
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="TmdbClientManager"/> class with a prepared client.
+        /// Lets a test supply a client whose HTTP traffic is answered locally instead of by TMDb.
+        /// </summary>
+        /// <param name="memoryCache">An instance of <see cref="IMemoryCache"/>.</param>
+        /// <param name="tmDbClient">The TMDb client this manager owns and disposes.</param>
+        internal TmdbClientManager(IMemoryCache memoryCache, TMDbClient tmDbClient)
         {
             _memoryCache = memoryCache;
-
-            var apiKey = Plugin.Instance.Configuration.TmdbApiKey;
-            apiKey = string.IsNullOrEmpty(apiKey) ? TmdbUtils.ApiKey : apiKey;
-            _tmDbClient = new TMDbClient(apiKey);
+            _tmDbClient = tmDbClient;
 
             // Not really interested in NotFoundException
             _tmDbClient.ThrowApiExceptions = false;
+        }
+
+        private static TMDbClient CreateClient()
+        {
+            var apiKey = Plugin.Instance.Configuration.TmdbApiKey;
+            apiKey = string.IsNullOrEmpty(apiKey) ? TmdbUtils.ApiKey : apiKey;
+            return new TMDbClient(apiKey);
         }
 
         /// <summary>
@@ -160,6 +177,9 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
 
         /// <summary>
         /// Gets a tv show episode group from the TMDb API based on the show id and the display order.
+        /// The display order is either a named order (originalAirDate, absolute, dvd, ...), which picks the
+        /// show's first episode group of that type, or the 24-character id of one TMDb episode group, which
+        /// is used directly (TMDb can hold several groups of one type, for example a TVDB order per season layout).
         /// </summary>
         /// <param name="tvShowId">The tv show's TMDb id.</param>
         /// <param name="displayOrder">The display order.</param>
@@ -170,17 +190,8 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
         /// <returns>The TMDb tv show episode group information or null if not found.</returns>
         private async Task<TvGroupCollection?> GetSeriesGroupAsync(int tvShowId, string displayOrder, string? language, string? imageLanguages, string? countryCode, CancellationToken cancellationToken)
         {
-            TvGroupType? groupType =
-                string.Equals(displayOrder, "originalAirDate", StringComparison.Ordinal) ? TvGroupType.OriginalAirDate :
-                string.Equals(displayOrder, "absolute", StringComparison.Ordinal) ? TvGroupType.Absolute :
-                string.Equals(displayOrder, "dvd", StringComparison.Ordinal) ? TvGroupType.DVD :
-                string.Equals(displayOrder, "digital", StringComparison.Ordinal) ? TvGroupType.Digital :
-                string.Equals(displayOrder, "storyArc", StringComparison.Ordinal) ? TvGroupType.StoryArc :
-                string.Equals(displayOrder, "production", StringComparison.Ordinal) ? TvGroupType.Production :
-                string.Equals(displayOrder, "tv", StringComparison.Ordinal) ? TvGroupType.TV :
-                null;
-
-            if (groupType is null)
+            var isGroupId = IsEpisodeGroupId(displayOrder);
+            if (!isGroupId && ParseGroupType(displayOrder) is null)
             {
                 return null;
             }
@@ -193,8 +204,11 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
 
             await EnsureClientConfigAsync().ConfigureAwait(false);
 
-            var series = await GetSeriesAsync(tvShowId, language, imageLanguages, countryCode, cancellationToken).ConfigureAwait(false);
-            var episodeGroupId = series?.EpisodeGroups?.Results?.Find(g => g.Type == groupType)?.Id;
+            // A group id names its group outright, so the show's own group list is not read.
+            var seriesGroups = isGroupId
+                ? null
+                : (await GetSeriesAsync(tvShowId, language, imageLanguages, countryCode, cancellationToken).ConfigureAwait(false))?.EpisodeGroups?.Results;
+            var episodeGroupId = ChooseEpisodeGroupId(displayOrder, seriesGroups);
 
             if (episodeGroupId is null)
             {
@@ -213,6 +227,41 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
 
             return group;
         }
+
+        /// <summary>
+        /// Chooses the TMDb episode group a series display order refers to.
+        /// </summary>
+        /// <param name="displayOrder">The series display order: a named order or a TMDb episode group id.</param>
+        /// <param name="seriesGroups">The episode groups TMDb lists for the show; read only for a named order.</param>
+        /// <returns>The id of the group to read, or null when the order is not a group order or the show has no such group.</returns>
+        internal static string? ChooseEpisodeGroupId(string displayOrder, IEnumerable<TvGroupCollection>? seriesGroups)
+        {
+            if (IsEpisodeGroupId(displayOrder))
+            {
+                return displayOrder;
+            }
+
+            var groupType = ParseGroupType(displayOrder);
+            return groupType is null ? null : seriesGroups?.FirstOrDefault(g => g.Type == groupType)?.Id;
+        }
+
+        /// <summary>
+        /// Recognizes a TMDb episode group id: 24 lowercase hexadecimal characters.
+        /// </summary>
+        /// <param name="displayOrder">The series display order; a series with no stored order passes null.</param>
+        /// <returns>Whether the display order is a group id rather than a named order.</returns>
+        private static bool IsEpisodeGroupId(string? displayOrder)
+            => displayOrder is { Length: 24 } && displayOrder.All(char.IsAsciiHexDigitLower);
+
+        private static TvGroupType? ParseGroupType(string displayOrder) =>
+            string.Equals(displayOrder, "originalAirDate", StringComparison.Ordinal) ? TvGroupType.OriginalAirDate :
+            string.Equals(displayOrder, "absolute", StringComparison.Ordinal) ? TvGroupType.Absolute :
+            string.Equals(displayOrder, "dvd", StringComparison.Ordinal) ? TvGroupType.DVD :
+            string.Equals(displayOrder, "digital", StringComparison.Ordinal) ? TvGroupType.Digital :
+            string.Equals(displayOrder, "storyArc", StringComparison.Ordinal) ? TvGroupType.StoryArc :
+            string.Equals(displayOrder, "production", StringComparison.Ordinal) ? TvGroupType.Production :
+            string.Equals(displayOrder, "tv", StringComparison.Ordinal) ? TvGroupType.TV :
+            null;
 
         /// <summary>
         /// Gets a tv season from the TMDb API based on the tv show's TMDb id.
@@ -373,7 +422,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
         }
 
         /// <summary>
-        /// Searches for a tv show using the TMDb API based on its name.
+        /// Searches for a tv show by name, allowing a one-year difference if the exact year has no results.
         /// </summary>
         /// <param name="name">The name of the tv show.</param>
         /// <param name="language">The tv show's language.</param>
@@ -394,6 +443,12 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
             var searchResults = await _tmDbClient
                 .SearchTvShowAsync(name, TmdbUtils.NormalizeLanguage(language, countryCode), includeAdult: Plugin.Instance.Configuration.IncludeAdult, firstAirDateYear: year, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+
+            if (year > 0 && searchResults?.Results is { Count: 0 })
+            {
+                var unfilteredResults = await SearchSeriesAsync(name, language, countryCode, 0, cancellationToken).ConfigureAwait(false);
+                return unfilteredResults?.Where(result => result.FirstAirDate is { } date && Math.Abs(date.Year - year) <= 1).ToArray();
+            }
 
             if (searchResults?.Results?.Count > 0)
             {
@@ -444,7 +499,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
         }
 
         /// <summary>
-        /// Searches for a movie based on its name using the TMDb API.
+        /// Searches for a movie by name, allowing a one-year difference if the exact year has no results.
         /// </summary>
         /// <param name="name">The name of the movie.</param>
         /// <param name="year">The release year of the movie.</param>
@@ -465,6 +520,12 @@ namespace MediaBrowser.Providers.Plugins.Tmdb
             var searchResults = await _tmDbClient
                 .SearchMovieAsync(name, TmdbUtils.NormalizeLanguage(language, countryCode), includeAdult: Plugin.Instance.Configuration.IncludeAdult, year: year, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+
+            if (year > 0 && searchResults?.Results is { Count: 0 })
+            {
+                var unfilteredResults = await SearchMovieAsync(name, 0, language, countryCode, cancellationToken).ConfigureAwait(false);
+                return unfilteredResults?.Where(result => result.ReleaseDate is { } date && Math.Abs(date.Year - year) <= 1).ToArray();
+            }
 
             if (searchResults?.Results?.Count > 0)
             {

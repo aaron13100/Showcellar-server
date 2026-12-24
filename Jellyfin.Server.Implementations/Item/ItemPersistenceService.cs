@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-02, 2026-11-03, 2026-11-13, 2026-11-15, 2026-12-13, 2026-12-23.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -11,6 +12,10 @@ using Jellyfin.Extensions;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Permalinks;
 using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Playlists;
 using Microsoft.EntityFrameworkCore;
@@ -29,6 +34,7 @@ public class ItemPersistenceService : IItemPersistenceService
     private readonly IDbContextFactory<JellyfinDbContext> _dbProvider;
     private readonly IServerApplicationHost _appHost;
     private readonly ILogger<ItemPersistenceService> _logger;
+    private readonly TimeProvider _clock;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ItemPersistenceService"/> class.
@@ -36,28 +42,152 @@ public class ItemPersistenceService : IItemPersistenceService
     /// <param name="dbProvider">The database context factory.</param>
     /// <param name="appHost">The application host.</param>
     /// <param name="logger">The logger.</param>
+    /// <param name="clock">The clock for metadata updates.</param>
     public ItemPersistenceService(
         IDbContextFactory<JellyfinDbContext> dbProvider,
         IServerApplicationHost appHost,
-        ILogger<ItemPersistenceService> logger)
+        ILogger<ItemPersistenceService> logger,
+        TimeProvider? clock = null)
     {
         _dbProvider = dbProvider;
         _appHost = appHost;
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
+    }
+
+    /// <inheritdoc />
+    public async Task RefineVideoKindAsync(
+        Video source,
+        Type targetType,
+        string currentPath,
+        CancellationToken cancellationToken,
+        Guid? primaryItemId = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var itemId = source.Id;
+        var expectedPath = source.Path;
+        if (targetType != typeof(Movie) && targetType != typeof(Episode) && targetType != typeof(MusicVideo))
+        {
+            throw new ArgumentException("A generic video can only be refined to Movie, Episode or MusicVideo.", nameof(targetType));
+        }
+
+        var db = await _dbProvider.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using (db.ConfigureAwait(false))
+        {
+            var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await using (transaction.ConfigureAwait(false))
+            {
+                var item = await db.BaseItems.SingleOrDefaultAsync(value => value.Id == itemId, cancellationToken).ConfigureAwait(false);
+                if (item is null || item.Path is null || !string.Equals(_appHost.ExpandVirtualPath(item.Path), expectedPath, StringComparison.Ordinal)
+                    || (item.Type != typeof(Video).FullName && item.Type != targetType.FullName))
+                {
+                    throw new PermalinkException(
+                        PermalinkErrorKind.Conflict,
+                        "media-classification-changed",
+                        "The media record's filename or classification changed before it could be refined.",
+                        itemId: itemId);
+                }
+
+                if (primaryItemId.HasValue)
+                {
+                    if (primaryItemId.Value.Equals(itemId))
+                    {
+                        throw new PermalinkException(
+                            PermalinkErrorKind.Conflict,
+                            "media-primary-version-mismatch",
+                            "A refined media record cannot be its own primary version.",
+                            itemId: itemId);
+                    }
+
+                    var primary = await db.BaseItems.SingleOrDefaultAsync(
+                        value => value.Id == primaryItemId.Value,
+                        cancellationToken).ConfigureAwait(false);
+                    if (primary is null || primary.Path is null
+                        || primary.Type != targetType.FullName
+                        || !string.Equals(_appHost.ExpandVirtualPath(primary.Path), currentPath, StringComparison.Ordinal))
+                    {
+                        throw new PermalinkException(
+                            PermalinkErrorKind.Conflict,
+                            "media-primary-version-mismatch",
+                            "The selected primary version no longer has the expected media kind and filename.",
+                            itemId: itemId);
+                    }
+
+                    item.PrimaryVersionId = primaryItemId.Value;
+                    item.OwnerId = primaryItemId.Value;
+
+                    var existingLink = await db.LinkedChildren.FirstOrDefaultAsync(
+                        value => value.ParentId == primaryItemId.Value && value.ChildId == itemId,
+                        cancellationToken).ConfigureAwait(false);
+                    if (existingLink is null)
+                    {
+                        var lastSortOrder = await db.LinkedChildren
+                            .Where(value => value.ParentId == primaryItemId.Value)
+                            .MaxAsync(value => (int?)value.SortOrder, cancellationToken).ConfigureAwait(false);
+                        db.LinkedChildren.Add(new LinkedChildEntity
+                        {
+                            ParentId = primaryItemId.Value,
+                            ChildId = itemId,
+                            ChildType = DbLinkedChildType.LinkedAlternateVersion,
+                            SortOrder = (lastSortOrder ?? -1) + 1
+                        });
+                    }
+                    else
+                    {
+                        existingLink.ChildType = DbLinkedChildType.LinkedAlternateVersion;
+                    }
+                }
+
+                var kind = targetType.Name.ToLowerInvariant();
+                if (item.PermalinkContentId.HasValue)
+                {
+                    var aliases = await db.MediaPermalinkAliases.Where(value => value.ContentId == item.PermalinkContentId.Value)
+                        .ToArrayAsync(cancellationToken).ConfigureAwait(false);
+                    // A generic video is an incomplete classification of the same
+                    // identified title. A known, different kind remains a separate
+                    // identity and is left to normal metadata identification.
+                    if (aliases.All(value => value.Kind == "video" || value.Kind == kind))
+                    {
+                        foreach (var alias in aliases.Where(value => value.Kind == "video"))
+                        {
+                            alias.Kind = kind;
+                            alias.UpdatedAtUtc = _clock.GetUtcNow().UtcDateTime;
+                        }
+                    }
+                }
+
+                item.Type = targetType.FullName!;
+                item.Path = _appHost.ReverseVirtualPath(currentPath);
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <inheritdoc />
     public void DeleteItem(params IReadOnlyList<Guid> ids)
+        => DeleteItems(new LibraryItemRemoval(ids, LibraryRemovalReason.Library));
+
+    /// <inheritdoc />
+    public void DeleteItems(LibraryItemRemoval removal)
     {
+        ArgumentNullException.ThrowIfNull(removal);
+        if (!Enum.IsDefined(removal.Reason))
+        {
+            throw new ArgumentOutOfRangeException(nameof(removal), removal.Reason, "Unknown library removal origin.");
+        }
+
+        var ids = removal.ItemIds;
         if (ids is null || ids.Count == 0 || ids.Any(f => f.Equals(BaseItemRepository.PlaceholderId)))
         {
-            throw new ArgumentException("Guid can't be empty or the placeholder id.", nameof(ids));
+            throw new ArgumentException("Guid can't be empty or the placeholder id.", nameof(removal));
         }
 
         using var context = _dbProvider.CreateDbContext();
         using var transaction = context.Database.BeginTransaction();
 
-        var date = (DateTime?)DateTime.UtcNow;
+        var recordedAt = _clock.GetUtcNow().UtcDateTime;
+        var date = (DateTime?)recordedAt;
 
         var descendantIds = DescendantQueryHelper.GetOwnedDescendantIdsBatch(context, ids);
         foreach (var id in ids)
@@ -81,6 +211,12 @@ public class ItemPersistenceService : IItemPersistenceService
         }
 
         var relatedItems = descendantIds.ToArray();
+        var removedContentIds = context.BaseItems
+            .WhereOneOrMany(relatedItems, value => value.Id)
+            .Where(value => value.PermalinkContentId.HasValue)
+            .Select(value => value.PermalinkContentId!.Value)
+            .Distinct()
+            .ToArray();
 
         // When batch-deleting, multiple items may have UserData for the same (UserId, CustomDataKey).
         // Moving all of them to PlaceholderId would violate the UNIQUE constraint.
@@ -117,10 +253,13 @@ public class ItemPersistenceService : IItemPersistenceService
             .Where(e => e.ItemId == BaseItemRepository.PlaceholderId)
             .ExecuteDelete();
 
+        // A stream number means nothing once the item's stream list is gone, so only "subtitles off" is retained.
         batchUserData
             .ExecuteUpdate(e => e
                 .SetProperty(f => f.RetentionDate, date)
-                .SetProperty(f => f.ItemId, BaseItemRepository.PlaceholderId));
+                .SetProperty(f => f.ItemId, BaseItemRepository.PlaceholderId)
+                .SetProperty(f => f.AudioStreamIndex, (int?)null)
+                .SetProperty(f => f.SubtitleStreamIndex, f => f.SubtitleStreamIndex == -1 ? f.SubtitleStreamIndex : null));
 
         context.AncestorIds.WhereOneOrMany(relatedItems, e => e.ItemId).ExecuteDelete();
         context.AncestorIds.WhereOneOrMany(relatedItems, e => e.ParentItemId).ExecuteDelete();
@@ -144,6 +283,18 @@ public class ItemPersistenceService : IItemPersistenceService
         context.PeopleBaseItemMap.WhereOneOrMany(relatedItems, e => e.ItemId).ExecuteDelete();
         context.Peoples.WhereOneOrMany(query, e => e.Id).Where(e => e.BaseItems!.Count == 0).ExecuteDelete();
         context.TrickplayInfos.WhereOneOrMany(relatedItems, e => e.ItemId).ExecuteDelete();
+        if (removedContentIds.Length > 0)
+        {
+            var cause = removal.Reason.ToString();
+            context.MediaPermalinkAliases
+                .WhereOneOrMany(removedContentIds, value => value.ContentId)
+                .Where(value => !context.BaseItems.Any(item => item.PermalinkContentId.HasValue && item.PermalinkContentId.Value.Equals(value.ContentId)))
+                .ExecuteUpdate(update => update
+                    .SetProperty(value => value.LastRemovalCause, cause)
+                    .SetProperty(value => value.LastRemovalRecordedAtUtc, date)
+                    .SetProperty(value => value.UpdatedAtUtc, recordedAt));
+        }
+
         context.SaveChanges();
         transaction.Commit();
     }
@@ -210,17 +361,18 @@ public class ItemPersistenceService : IItemPersistenceService
             var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             await using (transaction.ConfigureAwait(false))
             {
-                var userKeys = item.GetUserDataKeys().ToArray();
-                var retentionDate = (DateTime?)null;
+                var userKeys = item.GetUserDataKeys().Distinct().ToList();
 
-                await dbContext.UserData
+                var detached = await dbContext.UserData
                     .Where(e => e.ItemId == BaseItemRepository.PlaceholderId)
                     .Where(e => userKeys.Contains(e.CustomDataKey))
-                    .ExecuteUpdateAsync(
-                        e => e
-                            .SetProperty(f => f.ItemId, item.Id)
-                            .SetProperty(f => f.RetentionDate, retentionDate),
-                        cancellationToken).ConfigureAwait(false);
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (detached.Count > 0)
+                {
+                    await ReconcileUserDataAsync(dbContext, item, userKeys, detached, cancellationToken).ConfigureAwait(false);
+                }
 
                 item.UserData = await dbContext.UserData
                     .AsNoTracking()
@@ -230,6 +382,72 @@ public class ItemPersistenceService : IItemPersistenceService
 
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async Task ReconcileUserDataAsync(
+        JellyfinDbContext dbContext,
+        BaseItemDto item,
+        IReadOnlyList<string> userKeys,
+        List<UserData> detached,
+        CancellationToken cancellationToken)
+    {
+        var existing = await dbContext.UserData
+            .Where(e => e.ItemId == item.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        // Keys the item no longer reports are carried over: they may only be missing mid-refresh.
+        var winners = detached.Concat(existing)
+            .GroupBy(e => e.UserId)
+            .Select(g => (
+                Winner: g
+                    .OrderByDescending(e => e.LastPlayedDate)
+                    .ThenByDescending(e => e.PlayCount)
+                    .ThenByDescending(e => e.PlaybackPositionTicks)
+                    .First(),
+                Keys: userKeys.Union(g.Select(e => e.CustomDataKey)).ToList()))
+            .ToList();
+
+        dbContext.UserData.RemoveRange(detached);
+        dbContext.UserData.RemoveRange(existing);
+        await SaveUserDataAsync(dbContext, cancellationToken).ConfigureAwait(false);
+
+        foreach (var (winner, keys) in winners)
+        {
+            foreach (var key in keys)
+            {
+                dbContext.UserData.Add(new UserData
+                {
+                    ItemId = item.Id,
+                    Item = null,
+                    UserId = winner.UserId,
+                    User = null,
+                    CustomDataKey = key,
+                    RetentionDate = null,
+                    AudioStreamIndex = winner.AudioStreamIndex,
+                    IsFavorite = winner.IsFavorite,
+                    LastPlayedDate = winner.LastPlayedDate,
+                    Likes = winner.Likes,
+                    PlaybackPositionTicks = winner.PlaybackPositionTicks,
+                    PlayCount = winner.PlayCount,
+                    Played = winner.Played,
+                    Rating = winner.Rating,
+                    SubtitleStreamIndex = winner.SubtitleStreamIndex
+                });
+            }
+        }
+
+        await SaveUserDataAsync(dbContext, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task SaveUserDataAsync(JellyfinDbContext dbContext, CancellationToken cancellationToken)
+    {
+        // The database lock policy can signal a failed save with a negative result. The rows must not be
+        // committed as removed when their replacements were not stored.
+        if (await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false) < 0)
+        {
+            throw new DbUpdateException("Failed to save the reattached user data.");
         }
     }
 
@@ -257,14 +475,21 @@ public class ItemPersistenceService : IItemPersistenceService
         using var transaction = context.Database.BeginTransaction();
 
         var ids = tuples.Select(f => f.Item.Id).ToArray();
-        var existingItems = context.BaseItems.Where(e => ids.Contains(e.Id)).Select(f => f.Id).ToArray();
+        var existingItems = context.BaseItems
+            .Where(e => ids.Contains(e.Id))
+            .Select(e => new { e.Id, e.PermalinkContentId })
+            .ToDictionary(e => e.Id, e => e.PermalinkContentId);
 
         foreach (var item in tuples)
         {
             var entity = BaseItemMapper.Map(item.Item, _appHost);
             entity.TopParentId = item.TopParent?.Id;
+            if (existingItems.TryGetValue(entity.Id, out var existingContentId) && existingContentId.HasValue)
+            {
+                entity.PermalinkContentId = existingContentId;
+            }
 
-            if (!existingItems.Any(e => e == entity.Id))
+            if (!existingItems.ContainsKey(entity.Id))
             {
                 context.BaseItems.Add(entity);
             }
@@ -424,13 +649,20 @@ public class ItemPersistenceService : IItemPersistenceService
             allLinkedChildrenByParent = allLinkedChildren
                 .GroupBy(e => e.ParentId)
                 .ToDictionary(g => g.Key, g => g.ToList());
+
+            // The position is part of the key, so reordering rows in place would collide. Remove the old rows first and
+            // write the current list again below, inside the same transaction. A video only owns its alternate versions.
+            var videoIdSet = videoIds.ToHashSet();
+            context.LinkedChildren.RemoveRange(allLinkedChildren.Where(e =>
+                !videoIdSet.Contains(e.ParentId)
+                || e.ChildType is DbLinkedChildType.LocalAlternateVersion or DbLinkedChildType.LinkedAlternateVersion));
+            context.SaveChanges();
         }
 
         foreach (var item in tuples)
         {
             if (item.Item is Folder folder)
             {
-                var existingLinkedChildren = allLinkedChildrenByParent.GetValueOrDefault(item.Item.Id)?.ToList() ?? new List<LinkedChildEntity>();
                 if (folder.LinkedChildren.Length > 0)
                 {
 #pragma warning disable CS0618 // Type or member is obsolete - legacy path resolution for old data
@@ -467,12 +699,16 @@ public class ItemPersistenceService : IItemPersistenceService
                         }
                     }
 
-                    resolvedChildren = resolvedChildren
-                        .GroupBy(c => c.ChildId)
-                        .Select(g => g.Last())
-                        .ToList();
+                    // A playlist may hold the same item more than once; every other container lists each child once.
+                    if (folder is not Playlist)
+                    {
+                        resolvedChildren = resolvedChildren
+                            .GroupBy(c => c.ChildId)
+                            .Select(g => g.Last())
+                            .ToList();
+                    }
 
-                    var childIdsToCheck = resolvedChildren.Select(c => c.ChildId).ToList();
+                    var childIdsToCheck = resolvedChildren.Select(c => c.ChildId).Distinct().ToList();
                     var existingChildIds = childIdsToCheck.Count > 0
                         ? context.BaseItems
                             .Where(e => childIdsToCheck.Contains(e.Id))
@@ -480,7 +716,6 @@ public class ItemPersistenceService : IItemPersistenceService
                             .ToHashSet()
                         : [];
 
-                    var isPlaylist = folder is Playlist;
                     var sortOrder = 0;
                     foreach (var (linkedChild, childId) in resolvedChildren)
                     {
@@ -494,40 +729,21 @@ public class ItemPersistenceService : IItemPersistenceService
                             continue;
                         }
 
-                        var existingLink = existingLinkedChildren.FirstOrDefault(e => e.ChildId == childId);
-                        if (existingLink is null)
+                        context.LinkedChildren.Add(new LinkedChildEntity()
                         {
-                            context.LinkedChildren.Add(new LinkedChildEntity()
-                            {
-                                ParentId = item.Item.Id,
-                                ChildId = childId,
-                                ChildType = (DbLinkedChildType)linkedChild.Type,
-                                SortOrder = isPlaylist ? sortOrder : null
-                            });
-                        }
-                        else
-                        {
-                            existingLink.SortOrder = isPlaylist ? sortOrder : null;
-                            existingLink.ChildType = (DbLinkedChildType)linkedChild.Type;
-                            existingLinkedChildren.Remove(existingLink);
-                        }
+                            ParentId = item.Item.Id,
+                            ChildId = childId,
+                            ChildType = (DbLinkedChildType)linkedChild.Type,
+                            SortOrder = sortOrder
+                        });
 
                         sortOrder++;
                     }
-                }
-
-                if (existingLinkedChildren.Count > 0)
-                {
-                    context.LinkedChildren.RemoveRange(existingLinkedChildren);
                 }
             }
 
             if (item.Item is Video video)
             {
-                var existingLinkedChildren = (allLinkedChildrenByParent.GetValueOrDefault(video.Id) ?? new List<LinkedChildEntity>())
-                    .Where(e => (int)e.ChildType == 2 || (int)e.ChildType == 3)
-                    .ToList();
-
                 var newLinkedChildren = new List<(Guid ChildId, LinkedChildType Type)>();
 
                 if (video.LocalAlternateVersions.Length > 0)
@@ -590,51 +806,36 @@ public class ItemPersistenceService : IItemPersistenceService
                         continue;
                     }
 
-                    var existingLink = existingLinkedChildren.FirstOrDefault(e => e.ChildId == childId);
-                    if (existingLink is null)
+                    context.LinkedChildren.Add(new LinkedChildEntity
                     {
-                        context.LinkedChildren.Add(new LinkedChildEntity
-                        {
-                            ParentId = video.Id,
-                            ChildId = childId,
-                            ChildType = (DbLinkedChildType)childType,
-                            SortOrder = sortOrder
-                        });
-                    }
-                    else
-                    {
-                        existingLink.ChildType = (DbLinkedChildType)childType;
-                        existingLink.SortOrder = sortOrder;
-                        existingLinkedChildren.Remove(existingLink);
-                    }
+                        ParentId = video.Id,
+                        ChildId = childId,
+                        ChildType = (DbLinkedChildType)childType,
+                        SortOrder = sortOrder
+                    });
 
                     sortOrder++;
                 }
 
-                if (existingLinkedChildren.Count > 0)
+                var orphanedLocalVersionIds = (allLinkedChildrenByParent.GetValueOrDefault(video.Id) ?? [])
+                    .Where(e => e.ChildType == DbLinkedChildType.LocalAlternateVersion && !existingChildIds.Contains(e.ChildId))
+                    .Select(e => e.ChildId)
+                    .ToList();
+
+                if (orphanedLocalVersionIds.Count > 0)
                 {
-                    var orphanedLocalVersionIds = existingLinkedChildren
-                        .Where(e => e.ChildType == DbLinkedChildType.LocalAlternateVersion)
-                        .Select(e => e.ChildId)
+                    var orphanedItems = context.BaseItems
+                        .Where(e => orphanedLocalVersionIds.Contains(e.Id) && e.OwnerId == video.Id)
                         .ToList();
 
-                    context.LinkedChildren.RemoveRange(existingLinkedChildren);
-
-                    if (orphanedLocalVersionIds.Count > 0)
+                    if (orphanedItems.Count > 0)
                     {
-                        var orphanedItems = context.BaseItems
-                            .Where(e => orphanedLocalVersionIds.Contains(e.Id) && e.OwnerId == video.Id)
-                            .ToList();
-
-                        if (orphanedItems.Count > 0)
-                        {
-                            _logger.LogInformation(
-                                "Deleting {Count} orphaned LocalAlternateVersion items for video {VideoName} ({VideoId})",
-                                orphanedItems.Count,
-                                video.Name,
-                                video.Id);
-                            context.BaseItems.RemoveRange(orphanedItems);
-                        }
+                        _logger.LogInformation(
+                            "Deleting {Count} orphaned LocalAlternateVersion items for video {VideoName} ({VideoId})",
+                            orphanedItems.Count,
+                            video.Name,
+                            video.Id);
+                        context.BaseItems.RemoveRange(orphanedItems);
                     }
                 }
             }

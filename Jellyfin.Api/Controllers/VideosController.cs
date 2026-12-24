@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-14, 2026-09-18, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-11-22, 2026-12-05.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -29,6 +30,7 @@ using MediaBrowser.Model.Querying;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Api.Controllers;
 
@@ -47,6 +49,7 @@ public class VideosController : BaseJellyfinApiController
     private readonly ITranscodeManager _transcodeManager;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly EncodingHelper _encodingHelper;
+    private readonly ILogger<VideosController> _logger;
 
     private readonly TranscodingJobType _transcodingJobType = TranscodingJobType.Progressive;
 
@@ -62,6 +65,7 @@ public class VideosController : BaseJellyfinApiController
     /// <param name="transcodeManager">Instance of the <see cref="ITranscodeManager"/> interface.</param>
     /// <param name="httpClientFactory">Instance of the <see cref="IHttpClientFactory"/> interface.</param>
     /// <param name="encodingHelper">Instance of <see cref="EncodingHelper"/>.</param>
+    /// <param name="logger">Instance of the <see cref="ILogger{VideosController}"/> interface.</param>
     public VideosController(
         ILibraryManager libraryManager,
         IUserManager userManager,
@@ -71,7 +75,8 @@ public class VideosController : BaseJellyfinApiController
         IMediaEncoder mediaEncoder,
         ITranscodeManager transcodeManager,
         IHttpClientFactory httpClientFactory,
-        EncodingHelper encodingHelper)
+        EncodingHelper encodingHelper,
+        ILogger<VideosController> logger)
     {
         _libraryManager = libraryManager;
         _userManager = userManager;
@@ -82,6 +87,7 @@ public class VideosController : BaseJellyfinApiController
         _transcodeManager = transcodeManager;
         _httpClientFactory = httpClientFactory;
         _encodingHelper = encodingHelper;
+        _logger = logger;
     }
 
     /// <summary>
@@ -99,7 +105,7 @@ public class VideosController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
 
         var item = itemId.IsEmpty()
             ? (userId.IsNullOrEmpty()
@@ -220,10 +226,7 @@ public class VideosController : BaseJellyfinApiController
         foreach (var item in items.Where(i => !i.Id.Equals(primaryVersion.Id)))
         {
             item.SetPrimaryVersionId(primaryVersion.Id);
-
             await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-
-            // Re-route any playlist/collection references from this item to the primary
             await _libraryManager.RerouteLinkedChildReferencesAsync(item.Id, primaryVersion.Id).ConfigureAwait(false);
 
             if (!alternateVersionsOfPrimary.Any(i => i.ItemId.HasValue && i.ItemId.Value.Equals(item.Id)))
@@ -237,7 +240,9 @@ public class VideosController : BaseJellyfinApiController
 
             foreach (var linkedItem in item.LinkedAlternateVersions)
             {
-                if (linkedItem.ItemId.HasValue && !alternateVersionsOfPrimary.Any(i => i.ItemId.HasValue && i.ItemId.Value.Equals(linkedItem.ItemId.Value)))
+                if (linkedItem.ItemId.HasValue
+                    && !alternateVersionsOfPrimary.Any(i => i.ItemId.HasValue
+                        && i.ItemId.Value.Equals(linkedItem.ItemId.Value)))
                 {
                     alternateVersionsOfPrimary.Add(linkedItem);
                 }
@@ -252,6 +257,7 @@ public class VideosController : BaseJellyfinApiController
 
         primaryVersion.LinkedAlternateVersions = alternateVersionsOfPrimary.ToArray();
         await primaryVersion.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
+
         return NoContent();
     }
 
@@ -309,10 +315,12 @@ public class VideosController : BaseJellyfinApiController
     /// <param name="context">Optional. The <see cref="EncodingContext"/>.</param>
     /// <param name="streamOptions">Optional. The streaming options.</param>
     /// <param name="enableAudioVbrEncoding">Optional. Whether to enable Audio Encoding.</param>
+    /// <param name="hideEmbeddedSubtitles">Optional. With static, hide the embedded subtitle tracks of an MP4 from a player that loads subtitles separately.</param>
     /// <response code="200">Video stream returned.</response>
     /// <returns>A <see cref="FileResult"/> containing the audio file.</returns>
     [HttpGet("{itemId}/stream")]
     [HttpHead("{itemId}/stream", Name = "HeadVideoStream")]
+    [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesVideoFile]
     public async Task<ActionResult> GetVideoStream(
@@ -366,7 +374,8 @@ public class VideosController : BaseJellyfinApiController
         [FromQuery] int? videoStreamIndex,
         [FromQuery] EncodingContext? context,
         [FromQuery] Dictionary<string, string> streamOptions,
-        [FromQuery] bool enableAudioVbrEncoding = true)
+        [FromQuery] bool enableAudioVbrEncoding = true,
+        [FromQuery] bool hideEmbeddedSubtitles = false)
     {
         var isHeadRequest = Request.Method == System.Net.WebRequestMethods.Http.Head;
         // CTS lifecycle is managed internally.
@@ -475,9 +484,9 @@ public class VideosController : BaseJellyfinApiController
                 return File(liveStream, contentType);
             }
 
-            return FileStreamResponseHelpers.GetStaticFileResult(
-                state.MediaPath,
-                contentType);
+            return hideEmbeddedSubtitles
+                ? FileStreamResponseHelpers.GetStaticFileResultWithoutSubtitleTracks(state.MediaPath, contentType, _logger)
+                : FileStreamResponseHelpers.GetStaticFileResult(state.MediaPath, contentType);
         }
 
         // Need to start ffmpeg (because media can't be returned directly)
@@ -547,10 +556,12 @@ public class VideosController : BaseJellyfinApiController
     /// <param name="context">Optional. The <see cref="EncodingContext"/>.</param>
     /// <param name="streamOptions">Optional. The streaming options.</param>
     /// <param name="enableAudioVbrEncoding">Optional. Whether to enable Audio Encoding.</param>
+    /// <param name="hideEmbeddedSubtitles">Optional. With static, hide the embedded subtitle tracks of an MP4 from a player that loads subtitles separately.</param>
     /// <response code="200">Video stream returned.</response>
     /// <returns>A <see cref="FileResult"/> containing the audio file.</returns>
     [HttpGet("{itemId}/stream.{container}")]
     [HttpHead("{itemId}/stream.{container}", Name = "HeadVideoStreamByContainer")]
+    [Authorize]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesVideoFile]
     public Task<ActionResult> GetVideoStreamByContainer(
@@ -604,7 +615,8 @@ public class VideosController : BaseJellyfinApiController
         [FromQuery] int? videoStreamIndex,
         [FromQuery] EncodingContext? context,
         [FromQuery] Dictionary<string, string> streamOptions,
-        [FromQuery] bool enableAudioVbrEncoding = true)
+        [FromQuery] bool enableAudioVbrEncoding = true,
+        [FromQuery] bool hideEmbeddedSubtitles = false)
     {
         return GetVideoStream(
             itemId,
@@ -657,6 +669,7 @@ public class VideosController : BaseJellyfinApiController
             videoStreamIndex,
             context,
             streamOptions,
-            enableAudioVbrEncoding);
+            enableAudioVbrEncoding,
+            hideEmbeddedSubtitles);
     }
 }

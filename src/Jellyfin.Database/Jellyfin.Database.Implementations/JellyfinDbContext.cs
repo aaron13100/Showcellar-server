@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-04, 2026-11-15, 2026-12-12.
 using System;
 using System.Data.Common;
 using System.Linq;
@@ -99,6 +100,26 @@ public class JellyfinDbContext(DbContextOptions<JellyfinDbContext> options, ILog
     public DbSet<UserData> UserData => Set<UserData>();
 
     /// <summary>
+    /// Gets the <see cref="DbSet{TEntity}"/> containing the per-user watchlist ("My List") entries.
+    /// </summary>
+    public DbSet<UserWatchlist> UserWatchlists => Set<UserWatchlist>();
+
+    /// <summary>
+    /// Gets the <see cref="DbSet{TEntity}"/> containing the per-user, per-item playback progress revisions.
+    /// </summary>
+    public DbSet<PlaybackProgressRevision> PlaybackProgressRevisions => Set<PlaybackProgressRevision>();
+
+    /// <summary>
+    /// Gets the <see cref="DbSet{TEntity}"/> containing the offline playback progress operation receipts.
+    /// </summary>
+    public DbSet<PlaybackProgressReceipt> PlaybackProgressReceipts => Set<PlaybackProgressReceipt>();
+
+    /// <summary>
+    /// Gets the <see cref="DbSet{TEntity}"/> containing the per-device receipt retention watermarks.
+    /// </summary>
+    public DbSet<PlaybackProgressDeviceWatermark> PlaybackProgressDeviceWatermarks => Set<PlaybackProgressDeviceWatermark>();
+
+    /// <summary>
     /// Gets the <see cref="DbSet{TEntity}"/> containing the user data.
     /// </summary>
     public DbSet<AncestorId> AncestorIds => Set<AncestorId>();
@@ -112,6 +133,14 @@ public class JellyfinDbContext(DbContextOptions<JellyfinDbContext> options, ILog
     /// Gets the <see cref="DbSet{TEntity}"/> containing the user data.
     /// </summary>
     public DbSet<BaseItemEntity> BaseItems => Set<BaseItemEntity>();
+
+    /// <summary>
+    /// Gets the logical content aliases used to resolve permalinks.
+    /// </summary>
+    public DbSet<MediaPermalinkAlias> MediaPermalinkAliases => Set<MediaPermalinkAlias>();
+
+    /// <summary>Gets the playback preparation attempts.</summary>
+    public DbSet<PlaybackPreparationAttemptEntity> PlaybackPreparationAttempts => Set<PlaybackPreparationAttemptEntity>();
 
     /// <summary>
     /// Gets the <see cref="DbSet{TEntity}"/> containing the user data.

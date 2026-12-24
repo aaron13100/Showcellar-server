@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-22.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -107,7 +108,9 @@ public static class StreamingHelpers
                                           ?? state.SupportedSubtitleCodecs.FirstOrDefault();
         }
 
-        var item = libraryManager.GetItemById<BaseItem>(streamingRequest.Id)
+        // A null user is intentional for API-key principals; authenticated users must
+        // resolve the route item through their visible library, not the global store.
+        var item = libraryManager.GetItemById<BaseItem>(streamingRequest.Id, state.User)
             ?? throw new ResourceNotFoundException();
 
         state.IsInputVideo = item.MediaType == MediaType.Video;
@@ -115,32 +118,42 @@ public static class StreamingHelpers
         MediaSourceInfo? mediaSource = null;
         if (string.IsNullOrWhiteSpace(streamingRequest.LiveStreamId))
         {
+            mediaSource = await mediaSourceManager.GetMediaSource(
+                    item,
+                    streamingRequest.MediaSourceId,
+                    null,
+                    false,
+                    state.User,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (mediaSource is null)
+            {
+                throw new ResourceNotFoundException();
+            }
+
             var currentJob = !string.IsNullOrWhiteSpace(streamingRequest.PlaySessionId)
                 ? transcodeManager.GetTranscodingJob(streamingRequest.PlaySessionId)
                 : null;
 
-            if (currentJob is not null)
+            if (currentJob is not null
+                && currentJob.MediaSource is not null
+                && string.Equals(currentJob.MediaSource.Id, mediaSource.Id, StringComparison.OrdinalIgnoreCase)
+                && currentJob.MediaSource.Protocol == mediaSource.Protocol
+                && !string.IsNullOrEmpty(currentJob.MediaSource.Path)
+                && string.Equals(currentJob.MediaSource.Path, mediaSource.Path, StringComparison.Ordinal))
             {
                 mediaSource = currentJob.MediaSource;
-            }
-
-            if (mediaSource is null)
-            {
-                var mediaSources = await mediaSourceManager.GetPlaybackMediaSources(libraryManager.GetItemById<BaseItem>(streamingRequest.Id), null, false, false, cancellationToken).ConfigureAwait(false);
-
-                mediaSource = string.IsNullOrEmpty(streamingRequest.MediaSourceId)
-                    ? mediaSources[0]
-                    : mediaSources.FirstOrDefault(i => string.Equals(i.Id, streamingRequest.MediaSourceId, StringComparison.Ordinal));
-
-                if (mediaSource is null && Guid.Parse(streamingRequest.MediaSourceId).Equals(streamingRequest.Id))
-                {
-                    mediaSource = mediaSources[0];
-                }
             }
         }
         else
         {
-            var liveStreamInfo = await mediaSourceManager.GetLiveStreamWithDirectStreamProvider(streamingRequest.LiveStreamId, cancellationToken).ConfigureAwait(false);
+            var liveStreamInfo = await mediaSourceManager.GetLiveStreamWithDirectStreamProvider(
+                    streamingRequest.LiveStreamId,
+                    item,
+                    streamingRequest.MediaSourceId,
+                    state.User,
+                    cancellationToken)
+                .ConfigureAwait(false);
             mediaSource = liveStreamInfo.Item1;
             state.DirectStreamProvider = liveStreamInfo.Item2;
 

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-04, 2026-12-05.
 #nullable disable
 
 using System;
@@ -259,10 +260,34 @@ namespace Emby.Server.Implementations.SyncPlay
 
             if (sessionIsPlayingAnItem)
             {
-                var playlist = session.NowPlayingQueue.Select(item => item.Id).ToList();
+                var playingItemId = session.FullNowPlayingItem.Id;
+                var queue = session.NowPlayingQueue.ToList();
+
+                // Resume at the queue entry the session is playing: the playlist item id singles out the playing copy
+                // when the queue holds the same item more than once; clients that do not send it match by item id.
+                var playingIndex = queue.FindIndex(entry => entry.Id.Equals(playingItemId)
+                    && string.Equals(entry.PlaylistItemId, session.PlaylistItemId, StringComparison.Ordinal));
+                if (playingIndex < 0)
+                {
+                    playingIndex = queue.FindIndex(entry => entry.Id.Equals(playingItemId));
+                }
+
+                List<Guid> playlist;
+                if (playingIndex < 0)
+                {
+                    // A queue without the playing item (a client that reports none, or one left from an earlier
+                    // playback) starts the group from that item alone rather than from nothing.
+                    playlist = [playingItemId];
+                    playingIndex = 0;
+                }
+                else
+                {
+                    playlist = queue.ConvertAll(entry => entry.Id);
+                }
+
                 PlayQueue.Reset();
                 PlayQueue.SetPlaylist(playlist);
-                PlayQueue.SetPlayingItemById(session.FullNowPlayingItem.Id);
+                PlayQueue.SetPlayingItemByIndex(playingIndex);
                 RunTimeTicks = session.FullNowPlayingItem.RunTimeTicks ?? 0;
                 PositionTicks = session.PlayState.PositionTicks ?? 0;
 

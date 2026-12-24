@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-14, 2026-09-18, 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-13, 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -158,7 +159,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
 
         var item = itemId.IsEmpty()
             ? (userId.IsNullOrEmpty()
@@ -232,7 +233,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
         var item = itemId.IsEmpty()
             ? (userId.IsNullOrEmpty()
                 ? _libraryManager.RootFolder
@@ -368,9 +369,8 @@ public class LibraryController : BaseJellyfinApiController
     {
         var userId = User.GetUserId();
         var isApiKey = User.GetIsApiKey();
-        var user = userId.IsEmpty() && isApiKey
-            ? null
-            : _userManager.GetUserById(userId);
+        // API keys can be userless.
+        var user = _userManager.GetUserOrDefault(userId);
 
         if (user is null && !isApiKey)
         {
@@ -390,7 +390,7 @@ public class LibraryController : BaseJellyfinApiController
 
         _libraryManager.DeleteItem(
             item,
-            new DeleteOptions { DeleteFileLocation = true },
+            new DeleteOptions { DeleteFileLocation = true, RemovalReason = LibraryRemovalReason.Requested },
             true);
 
         return NoContent();
@@ -413,7 +413,7 @@ public class LibraryController : BaseJellyfinApiController
         var isApiKey = User.GetIsApiKey();
         var userId = User.GetUserId();
         var user = !isApiKey && !userId.IsEmpty()
-            ? _userManager.GetUserById(userId) ?? throw new ResourceNotFoundException()
+            ? _userManager.GetUserOrDefault(userId) ?? throw new ResourceNotFoundException()
             : null;
 
         if (!isApiKey && user is null)
@@ -421,6 +421,7 @@ public class LibraryController : BaseJellyfinApiController
             return Unauthorized("Unauthorized access");
         }
 
+        var items = new List<BaseItem>(ids.Length);
         foreach (var i in ids)
         {
             var item = _libraryManager.GetItemById<BaseItem>(i, user);
@@ -434,9 +435,14 @@ public class LibraryController : BaseJellyfinApiController
                 return Unauthorized("Unauthorized access");
             }
 
+            items.Add(item);
+        }
+
+        foreach (var item in items)
+        {
             _libraryManager.DeleteItem(
                 item,
-                new DeleteOptions { DeleteFileLocation = true },
+                new DeleteOptions { DeleteFileLocation = true, RemovalReason = LibraryRemovalReason.Requested },
                 true);
         }
 
@@ -460,7 +466,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
 
         var query = new InternalItemsQuery(user)
         {
@@ -493,7 +499,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
         var item = _libraryManager.GetItemById<BaseItem>(itemId, user);
         if (item is null)
         {
@@ -674,9 +680,7 @@ public class LibraryController : BaseJellyfinApiController
     public async Task<ActionResult> GetDownload([FromRoute, Required] Guid itemId)
     {
         var userId = User.GetUserId();
-        var user = userId.IsEmpty()
-            ? null
-            : _userManager.GetUserById(userId);
+        var user = _userManager.GetUserOrDefault(userId);
         var item = _libraryManager.GetItemById<BaseItem>(itemId, user);
         if (item is null)
         {
@@ -746,7 +750,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
 
         if (user is null)
         {
@@ -816,7 +820,7 @@ public class LibraryController : BaseJellyfinApiController
         userId = RequestHelpers.GetUserId(User, userId);
         var user = userId.IsNullOrEmpty()
             ? null
-            : _userManager.GetUserById(userId.Value);
+            : _userManager.GetUserOrDefault(userId.Value);
         var item = itemId.IsEmpty()
             ? (user is null
                 ? _libraryManager.RootFolder

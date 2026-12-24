@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-14, 2026-09-18, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -262,7 +263,7 @@ public class ItemLookupController : BaseJellyfinApiController
             item.Name,
             searchResult.ProviderIds);
 
-        // Since the refresh process won't erase provider Ids, we need to set this explicitly now.
+        // Since the refresh process won't erase provider Ids, set these explicitly first.
         item.ProviderIds = searchResult.ProviderIds;
         await _providerManager.RefreshFullItem(
             item,

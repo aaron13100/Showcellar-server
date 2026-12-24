@@ -1,8 +1,10 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-13, 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
 
 namespace MediaBrowser.Controller.Persistence;
 
@@ -11,11 +13,29 @@ namespace MediaBrowser.Controller.Persistence;
 /// </summary>
 public interface IItemPersistenceService
 {
+    /// <summary>Refines a generic video's classification without replacing its record or metadata.</summary>
+    /// <param name="source">The existing record observed by the library.</param>
+    /// <param name="targetType">Movie, Episode or MusicVideo.</param>
+    /// <param name="currentPath">The current filename, including a completed container conversion.</param>
+    /// <param name="cancellationToken">The caller's cancellation token.</param>
+    /// <param name="primaryItemId">The existing primary version, when this record is being linked to one.</param>
+    /// <returns>The completion of the metadata update.</returns>
+    Task RefineVideoKindAsync(
+        Video source,
+        Type targetType,
+        string currentPath,
+        CancellationToken cancellationToken,
+        Guid? primaryItemId = null);
+
     /// <summary>
     /// Deletes items by their IDs.
     /// </summary>
     /// <param name="ids">The IDs to delete.</param>
     void DeleteItem(params IReadOnlyList<Guid> ids);
+
+    /// <summary>Deletes items and records their removal origin in the same transaction.</summary>
+    /// <param name="removal">The records and known origin of the removal.</param>
+    void DeleteItems(LibraryItemRemoval removal);
 
     /// <summary>
     /// Saves items to the database.

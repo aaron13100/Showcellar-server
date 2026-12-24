@@ -1,10 +1,13 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-11.
 #pragma warning disable CS1591
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using Emby.Naming.Common;
@@ -28,6 +31,12 @@ namespace MediaBrowser.Providers.Subtitles
 {
     public class SubtitleManager : ISubtitleManager
     {
+        // Shorter than the daily "Download missing subtitles" interval, so each run still tries
+        // a refused login once and picks up a corrected password without a restart.
+        private static readonly TimeSpan _refusedCredentialsPause = TimeSpan.FromHours(12);
+
+        private readonly ConcurrentDictionary<string, DateTimeOffset> _pausedProviders = new(StringComparer.OrdinalIgnoreCase);
+        private readonly TimeProvider _clock;
         private readonly ILogger<SubtitleManager> _logger;
         private readonly IFileSystem _fileSystem;
         private readonly ILibraryMonitor _monitor;
@@ -44,8 +53,10 @@ namespace MediaBrowser.Providers.Subtitles
             IMediaSourceManager mediaSourceManager,
             ILocalizationManager localizationManager,
             IEnumerable<ISubtitleProvider> subtitleProviders,
-            NamingOptions namingOptions)
+            NamingOptions namingOptions,
+            TimeProvider clock)
         {
+            _clock = clock;
             _logger = logger;
             _fileSystem = fileSystem;
             _monitor = monitor;
@@ -77,7 +88,9 @@ namespace MediaBrowser.Providers.Subtitles
 
             var contentType = request.ContentType;
             var providers = _subtitleProviders
-                .Where(i => i.SupportedMediaTypes.Contains(contentType) && !request.DisabledSubtitleFetchers.Contains(i.Name, StringComparison.OrdinalIgnoreCase))
+                .Where(i => i.SupportedMediaTypes.Contains(contentType)
+                    && !request.DisabledSubtitleFetchers.Contains(i.Name, StringComparison.OrdinalIgnoreCase)
+                    && !(request.IsAutomated && IsPaused(i)))
                 .OrderBy(i =>
                 {
                     var index = request.SubtitleFetcherOrder.IndexOf(i.Name);
@@ -105,6 +118,7 @@ namespace MediaBrowser.Providers.Subtitles
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error downloading subtitles from {Provider}", provider.Name);
+                        PauseIfCredentialsRefused(provider, ex);
                     }
                 }
 
@@ -124,6 +138,7 @@ namespace MediaBrowser.Providers.Subtitles
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error downloading subtitles from {Name}", i.Name);
+                    PauseIfCredentialsRefused(i, ex);
                     return Array.Empty<RemoteSubtitleInfo>();
                 }
             });
@@ -170,6 +185,7 @@ namespace MediaBrowser.Providers.Subtitles
                     Provider = provider.Name
                 });
 
+                PauseIfCredentialsRefused(provider, ex);
                 throw;
             }
         }
@@ -353,6 +369,27 @@ namespace MediaBrowser.Providers.Subtitles
             }
 
             return SearchSubtitles(request, cancellationToken);
+        }
+
+        private bool IsPaused(ISubtitleProvider provider)
+            => _pausedProviders.TryGetValue(provider.Name, out var until) && _clock.GetUtcNow() < until;
+
+        // A refused login fails the same way for every video, and repeating it can get the
+        // account blocked. Searches the user starts are not paused.
+        private void PauseIfCredentialsRefused(ISubtitleProvider provider, Exception ex)
+        {
+            if (ex is not AuthenticationException)
+            {
+                return;
+            }
+
+            var until = _clock.GetLocalNow() + _refusedCredentialsPause;
+            _pausedProviders[provider.Name] = until;
+            _logger.LogWarning(
+                "{Provider} refused its configured credentials, so automated subtitle downloads skip it until {Until}. Check the account settings of that provider. It reported: {Reason}",
+                provider.Name,
+                until,
+                ex.Message);
         }
 
         private void Normalize(IEnumerable<RemoteSubtitleInfo> subtitles)

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-14, 2026-09-18, 2026-10-14, 2026-10-31, 2026-11-15.
 namespace MediaBrowser.Model.Entities
 {
     /// <summary>
@@ -39,5 +40,12 @@ namespace MediaBrowser.Model.Entities
         /// API call updated item user data.
         /// </summary>
         UpdateUserData = 7,
+
+        /// <summary>
+        /// The user removed the item from their Continue Watching rail by
+        /// clearing only the resume position; watched state, play count and
+        /// ratings are deliberately untouched.
+        /// </summary>
+        ResumeCleared = 8,
     }
 }

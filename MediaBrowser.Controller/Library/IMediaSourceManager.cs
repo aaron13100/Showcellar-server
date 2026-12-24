@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-22.
 #nullable disable
 
 #pragma warning disable CA1002, CS1591
@@ -84,6 +85,18 @@ namespace MediaBrowser.Controller.Library
         Task<MediaSourceInfo> GetMediaSource(BaseItem item, string mediaSourceId, string liveStreamId, bool enablePathSubstitution, CancellationToken cancellationToken);
 
         /// <summary>
+        /// Gets a media source after applying the supplied user's library visibility.
+        /// </summary>
+        /// <param name="item">Item to use.</param>
+        /// <param name="mediaSourceId">Media source to get.</param>
+        /// <param name="liveStreamId">Live stream to use.</param>
+        /// <param name="enablePathSubstitution">Option to enable path substitution.</param>
+        /// <param name="user">User whose library visibility applies, or null for an unrestricted trusted context.</param>
+        /// <param name="cancellationToken">Cancellation token to use for operation.</param>
+        /// <returns>The authorized media source wrapped in an awaitable task.</returns>
+        Task<MediaSourceInfo> GetMediaSource(BaseItem item, string mediaSourceId, string liveStreamId, bool enablePathSubstitution, User user, CancellationToken cancellationToken);
+
+        /// <summary>
         /// Opens the media source.
         /// </summary>
         /// <param name="request">The request.</param>
@@ -102,6 +115,22 @@ namespace MediaBrowser.Controller.Library
         Task<MediaSourceInfo> GetLiveStream(string id, CancellationToken cancellationToken);
 
         Task<Tuple<MediaSourceInfo, IDirectStreamProvider>> GetLiveStreamWithDirectStreamProvider(string id, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Gets an open live stream after validating its item binding and requested source.
+        /// </summary>
+        /// <param name="id">The live stream identifier.</param>
+        /// <param name="item">The route item.</param>
+        /// <param name="mediaSourceId">The explicitly requested source, if any.</param>
+        /// <param name="user">The requesting user, or null for a trusted API-key context.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The live source and direct provider, or a tuple containing nulls when unauthorized or closed.</returns>
+        Task<Tuple<MediaSourceInfo, IDirectStreamProvider>> GetLiveStreamWithDirectStreamProvider(
+            string id,
+            BaseItem item,
+            string mediaSourceId,
+            User user,
+            CancellationToken cancellationToken);
 
         /// <summary>
         /// Gets the live stream info.

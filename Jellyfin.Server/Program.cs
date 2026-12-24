@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-20, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-23, 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -5,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using CommandLine;
@@ -12,6 +14,7 @@ using Emby.Server.Implementations;
 using Emby.Server.Implementations.Configuration;
 using Emby.Server.Implementations.Serialization;
 using Jellyfin.Database.Implementations;
+using Jellyfin.Database.Providers.Sqlite;
 using Jellyfin.Server.Extensions;
 using Jellyfin.Server.Helpers;
 using Jellyfin.Server.Implementations.DatabaseConfiguration;
@@ -54,6 +57,11 @@ namespace Jellyfin.Server
         public const string LoggingConfigFileSystem = "logging.json";
 
         private static readonly SerilogLoggerFactory _loggerFactory = new SerilogLoggerFactory();
+
+        // Set by a termination signal or by the launcher going away. It lives for the whole process, because the
+        // hosts that also listen for signals do not exist, or do not stop the program, while the server starts.
+        private static readonly CancellationTokenSource _stopRequest = new();
+
         private static SetupServer? _setupServer;
         private static CoreAppHost? _appHost;
         private static IHost? _jellyfinHost = null;
@@ -86,6 +94,7 @@ namespace Jellyfin.Server
             _restoreFromBackup = options.RestoreArchive;
             _startTimestamp = Stopwatch.GetTimestamp();
             ServerApplicationPaths appPaths = StartupHelpers.CreateApplicationPaths(options);
+            using var dataDirectoryLock = StartupHelpers.AcquireDataDirectoryLock(appPaths);
             appPaths.MakeSanityCheckOrThrow();
 
             // $JELLYFIN_LOG_DIR needs to be set for the logger configuration manager
@@ -94,6 +103,10 @@ namespace Jellyfin.Server
             // Enable cl-va P010 interop for tonemapping on Intel VAAPI
             Environment.SetEnvironmentVariable("NEOReadDebugKeys", "1");
             Environment.SetEnvironmentVariable("EnableExtendedVaFormats", "1");
+
+            using var interrupt = PosixSignalRegistration.Create(PosixSignal.SIGINT, RequestStop);
+            using var quit = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, RequestStop);
+            using var terminate = PosixSignalRegistration.Create(PosixSignal.SIGTERM, RequestStop);
 
             await StartupHelpers.InitLoggingConfigFile(appPaths).ConfigureAwait(false);
 
@@ -114,6 +127,14 @@ namespace Jellyfin.Server
                 Assembly.GetEntryAssembly()!.GetName().Version!.ToString(3));
 
             StartupHelpers.LogEnvironmentInfo(_logger, appPaths);
+
+            using var parentWatch = IsOwnedByLauncher()
+                ? new ParentLifelineService(_loggerFactory.CreateLogger<ParentLifelineService>(), _stopRequest.Cancel)
+                : null;
+            if (parentWatch is not null)
+            {
+                await parentWatch.StartAsync(CancellationToken.None).ConfigureAwait(false);
+            }
 
             // If hosting the web client, validate the client content path
             if (startupConfig.HostWebClient())
@@ -139,21 +160,36 @@ namespace Jellyfin.Server
             StartupHelpers.PerformStaticInitialization();
 
             SetupServer.ReportActivity(StartupActivity.Initializing);
-            await ApplyStartupMigrationAsync(appPaths, startupConfig, options).ConfigureAwait(false);
-
-            do
+            try
             {
-                await StartServer(appPaths, options, startupConfig).ConfigureAwait(false);
+                await ApplyStartupMigrationAsync(appPaths, startupConfig, options, _stopRequest.Token).ConfigureAwait(false);
 
-                if (_restartOnShutdown)
+                do
                 {
-                    _startTimestamp = Stopwatch.GetTimestamp();
-                    await _setupServer.StopAsync().ConfigureAwait(false);
-                    await _setupServer.RunAsync().ConfigureAwait(false);
-                }
-            } while (_restartOnShutdown);
+                    _stopRequest.Token.ThrowIfCancellationRequested();
+                    await StartServer(appPaths, options, startupConfig).ConfigureAwait(false);
+
+                    if (_restartOnShutdown)
+                    {
+                        _startTimestamp = Stopwatch.GetTimestamp();
+                        await _setupServer.StopAsync().ConfigureAwait(false);
+                        await _setupServer.RunAsync().ConfigureAwait(false);
+                    }
+                } while (_restartOnShutdown);
+            }
+            catch (OperationCanceledException) when (_stopRequest.IsCancellationRequested)
+            {
+                _logger.LogInformation("Stopped during startup, as requested. Any remaining work is done at the next start");
+            }
 
             _setupServer.Dispose();
+        }
+
+        private static void RequestStop(PosixSignalContext context)
+        {
+            // The program ends by itself, at its next safe point.
+            context.Cancel = true;
+            _stopRequest.Cancel();
         }
 
         private static async Task StartServer(IServerApplicationPaths appPaths, StartupOptions options, IConfiguration startupConfig)
@@ -206,17 +242,23 @@ namespace Jellyfin.Server
 
                 var jellyfinMigrationService = ActivatorUtilities.CreateInstance<JellyfinMigrationService>(appHost.ServiceProvider);
                 SetupServer.ReportActivity(StartupActivity.PreparingMigrations);
+                _stopRequest.Token.ThrowIfCancellationRequested();
                 await jellyfinMigrationService.PrepareSystemForMigration(_logger).ConfigureAwait(false);
                 // "Preparing migrations" carries through the DB read; per-migration progress is reported
                 // as "Running migration X of Y" from inside the step once the pending set is known.
-                await jellyfinMigrationService.MigrateStepAsync(JellyfinMigrationStageTypes.CoreInitialisation, appHost.ServiceProvider).ConfigureAwait(false);
+                await jellyfinMigrationService.MigrateStepAsync(JellyfinMigrationStageTypes.CoreInitialisation, appHost.ServiceProvider, _stopRequest.Token).ConfigureAwait(false);
+                _stopRequest.Token.ThrowIfCancellationRequested();
 
                 SetupServer.ReportActivity(StartupActivity.InitializingServices);
                 await appHost.InitializeServices(startupConfig).ConfigureAwait(false);
                 _appHost = appHost;
 
-                await jellyfinMigrationService.MigrateStepAsync(JellyfinMigrationStageTypes.AppInitialisation, appHost.ServiceProvider).ConfigureAwait(false);
+                await jellyfinMigrationService.MigrateStepAsync(JellyfinMigrationStageTypes.AppInitialisation, appHost.ServiceProvider, _stopRequest.Token).ConfigureAwait(false);
                 await jellyfinMigrationService.CleanupSystemAfterMigration(_logger).ConfigureAwait(false);
+                _stopRequest.Token.ThrowIfCancellationRequested();
+
+                // From here the main host is what stops; a request made while it starts is passed on to it.
+                using var stopMainHost = _stopRequest.Token.Register(_jellyfinHost.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication);
                 try
                 {
                     configurationCompleted = true;
@@ -251,16 +293,18 @@ namespace Jellyfin.Server
                 _restartOnShutdown = appHost.ShouldRestart;
                 _restoreFromBackup = appHost.RestoreBackupPath;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !_stopRequest.IsCancellationRequested)
             {
                 _restartOnShutdown = false;
                 _logger.LogCritical(ex, "Error while starting server");
                 if (_setupServer!.IsAlive && !configurationCompleted)
                 {
                     _setupServer!.SoftStop();
-                    if (options.StartupMode is null or Configuration.StartupMode.MediaServer)
+
+                    // Keep the error page up, unless the app that started this server is there to show the error.
+                    if (!IsOwnedByLauncher() && options.StartupMode is null or Configuration.StartupMode.MediaServer)
                     {
-                        await Task.Delay(TimeSpan.FromMinutes(10)).ConfigureAwait(false);
+                        await Task.Delay(TimeSpan.FromMinutes(10), _stopRequest.Token).ConfigureAwait(false);
                     }
 
                     await _setupServer!.StopAsync().ConfigureAwait(false);
@@ -275,7 +319,7 @@ namespace Jellyfin.Server
 
                     var databaseProvider = appHost.ServiceProvider.GetRequiredService<IJellyfinDatabaseProvider>();
                     using var shutdownSource = new CancellationTokenSource();
-                    shutdownSource.CancelAfter((int)TimeSpan.FromSeconds(60).TotalMicroseconds);
+                    shutdownSource.CancelAfter(TimeSpan.FromSeconds(60));
                     await databaseProvider.RunShutdownTask(shutdownSource.Token).ConfigureAwait(false);
                 }
 
@@ -294,8 +338,9 @@ namespace Jellyfin.Server
         /// <param name="appPaths">Application Paths.</param>
         /// <param name="startupConfig">Startup Config.</param>
         /// <param name="startupOptions">The applications startup options.</param>
+        /// <param name="stopRequested">Ends the run between two migrations.</param>
         /// <returns>A task.</returns>
-        public static async Task ApplyStartupMigrationAsync(ServerApplicationPaths appPaths, IConfiguration startupConfig, StartupOptions startupOptions)
+        public static async Task ApplyStartupMigrationAsync(ServerApplicationPaths appPaths, IConfiguration startupConfig, StartupOptions startupOptions, CancellationToken stopRequested = default)
         {
             _migrationLogger = StartupLogger.Logger.BeginGroup<JellyfinMigrationService>($"Migration Service");
             var startupConfigurationManager = new ServerConfigurationManager(appPaths, _loggerFactory, new MyXmlSerializer());
@@ -312,9 +357,15 @@ namespace Jellyfin.Server
 
             PrepareDatabaseProvider(startupService);
 
+            // StartApp owns the data directory for the entire server lifetime, including every migration stage.
+            if (startupService.GetRequiredService<IJellyfinDatabaseProvider>() is SqliteDatabaseProvider sqliteProvider)
+            {
+                await sqliteProvider.ClearAbandonedMigrationLockAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+
             var jellyfinMigrationService = ActivatorUtilities.CreateInstance<JellyfinMigrationService>(startupService);
             await jellyfinMigrationService.CheckFirstTimeRunOrMigration(appPaths, startupOptions).ConfigureAwait(false);
-            await jellyfinMigrationService.MigrateStepAsync(Migrations.Stages.JellyfinMigrationStageTypes.PreInitialisation, startupService).ConfigureAwait(false);
+            await jellyfinMigrationService.MigrateStepAsync(Migrations.Stages.JellyfinMigrationStageTypes.PreInitialisation, startupService, stopRequested).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -366,6 +417,10 @@ namespace Jellyfin.Server
                 .AddEnvironmentVariables("JELLYFIN_")
                 .AddInMemoryCollection(commandLineOpts.ConvertToConfig());
         }
+
+        // The launcher sets the variable on the servers it starts, without the JELLYFIN_ prefix of the settings.
+        private static bool IsOwnedByLauncher()
+            => ParentLifelineService.IsRequested(new ConfigurationBuilder().AddEnvironmentVariables().Build());
 
         private static void PrepareDatabaseProvider(IServiceProvider services)
         {

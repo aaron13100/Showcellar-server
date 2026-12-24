@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-26, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
 using System;
 using System.Threading.Tasks;
 using Jellyfin.Api.ModelBinders;
@@ -301,6 +302,7 @@ public class TrailersController : BaseJellyfinApiController
                 genreIds,
                 audioLanguages,
                 subtitleLanguages,
+                null,
                 enableTotalRecordCount,
                 enableImages).ConfigureAwait(false);
     }

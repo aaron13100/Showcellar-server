@@ -1,4 +1,6 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-29, 2026-12-04, 2026-12-12, 2026-12-14.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -20,6 +22,7 @@ using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using MediaBrowser.Model.Net;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Photo = MediaBrowser.Controller.Entities.Photo;
 
@@ -33,6 +36,9 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
     // Increment this when there's a change requiring caches to be invalidated
     private const char Version = '3';
 
+    // The existing warm variants occupied about 186 MiB on the deployed server.
+    private const int WarmRenditionByteLimit = 256 * 1024 * 1024;
+
     private static readonly HashSet<string> _transparentImageTypes
         = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".webp", ".gif", ".svg" };
 
@@ -42,6 +48,8 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
     private readonly IImageEncoder _imageEncoder;
 
     private readonly AsyncNonKeyedLocker _parallelEncodingLimit;
+    private readonly ConcurrentDictionary<string, Lazy<Task<(string Path, string? MimeType, DateTime DateModified)>>> _inFlightImages = new(StringComparer.Ordinal);
+    private readonly MemoryCache _warmRenditions = new(new MemoryCacheOptions { SizeLimit = WarmRenditionByteLimit });
 
     private bool _disposed;
 
@@ -117,6 +125,58 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
     /// <inheritdoc />
     public async Task<(string Path, string? MimeType, DateTime DateModified)> ProcessImage(ImageProcessingOptions options)
     {
+        var (path, mimeType, dateModified, _) = await ResolveImage(options, useWarmRendition: false).ConfigureAwait(false);
+        return (path, mimeType, dateModified);
+    }
+
+    /// <inheritdoc />
+    public Task<(string Path, string? MimeType, DateTime DateModified, byte[]? Bytes)> GetImageForDelivery(ImageProcessingOptions options)
+        => ResolveImage(options, useWarmRendition: true);
+
+    /// <inheritdoc />
+    public async Task WarmImage(ImageProcessingOptions options, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var (path, mimeType, dateModified) = await ProcessImage(options).WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!path.StartsWith(ResizedImageCachePath + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_warmRenditions.TryGetValue(path, out WarmRendition retained))
+        {
+            if (retained.DateModified == dateModified)
+            {
+                return;
+            }
+
+            _warmRenditions.Remove(path);
+        }
+
+        try
+        {
+            using var rendition = File.OpenRead(path);
+            var length = rendition.Length;
+            if (length is <= 0 or > WarmRenditionByteLimit)
+            {
+                return;
+            }
+
+            var bytes = GC.AllocateUninitializedArray<byte>((int)length);
+            await rendition.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            _warmRenditions.Set(path, new WarmRendition(mimeType, dateModified, bytes), new MemoryCacheEntryOptions { Size = bytes.Length });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Unable to retain warmed rendition {Path}", path);
+        }
+    }
+
+    private async Task<(string Path, string? MimeType, DateTime DateModified, byte[]? Bytes)> ResolveImage(
+        ImageProcessingOptions options,
+        bool useWarmRendition)
+    {
         ItemImageInfo originalImage = options.Image;
         BaseItem item = options.Item;
 
@@ -131,16 +191,18 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
         var mimeType = MimeTypes.GetMimeType(originalImagePath);
         if (!_imageEncoder.SupportsImageEncoding)
         {
-            return (originalImagePath, mimeType, dateModified);
+            return (originalImagePath, mimeType, dateModified, null);
         }
 
         var supportedImageInfo = await GetSupportedImage(originalImagePath, dateModified).ConfigureAwait(false);
         originalImagePath = supportedImageInfo.Path;
 
-        // Original file doesn't exist, or original file is gif.
-        if (!File.Exists(originalImagePath) || string.Equals(mimeType, MediaTypeNames.Image.Gif, StringComparison.OrdinalIgnoreCase))
+        // A gif is served as it is. Whether the original exists matters only to a resize, so it is checked on a cache
+        // miss below: the cache key already carries the original's path and date, and a cached rendition must not
+        // wait on a cold read of the original's folder first.
+        if (string.Equals(mimeType, MediaTypeNames.Image.Gif, StringComparison.OrdinalIgnoreCase))
         {
-            return (originalImagePath, mimeType, dateModified);
+            return (originalImagePath, mimeType, dateModified, null);
         }
 
         dateModified = supportedImageInfo.DateModified;
@@ -169,7 +231,7 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
         if (options.HasDefaultOptions(originalImagePath, originalImageSize) && (!autoOrient || !options.RequiresAutoOrientation))
         {
             // Just spit out the original file if all the options are default
-            return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified);
+            return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified, null);
         }
 
         int quality = options.Quality;
@@ -192,31 +254,63 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
             options.BackgroundColor,
             options.ForegroundLayer);
 
+        if (useWarmRendition && _warmRenditions.TryGetValue(cacheFilePath, out WarmRendition retained))
+        {
+            return (cacheFilePath, retained.MimeType, retained.DateModified, retained.Bytes);
+        }
+
+        // Skia writes directly to the cache path. Share the lookup as well as the write.
+        var pending = _inFlightImages.GetOrAdd(cacheFilePath, _ => new(GetOrEncodeImageAsync));
         try
         {
-            if (!File.Exists(cacheFilePath))
-            {
-                string resultPath;
-
-                // Limit number of parallel (more precisely: concurrent) image encodings to prevent a high memory usage
-                using (await _parallelEncodingLimit.LockAsync().ConfigureAwait(false))
-                {
-                    resultPath = _imageEncoder.EncodeImage(originalImagePath, dateModified, cacheFilePath, autoOrient, orientation, quality, options, outputFormat);
-                }
-
-                if (string.Equals(resultPath, originalImagePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified);
-                }
-            }
-
-            return (cacheFilePath, outputFormat.GetMimeType(), _fileSystem.GetLastWriteTimeUtc(cacheFilePath));
+            var (path, type, modified) = await pending.Value.ConfigureAwait(false);
+            return (path, type, modified, null);
         }
-        catch (Exception ex)
+        finally
         {
-            // If it fails for whatever reason, return the original image
-            _logger.LogError(ex, "Error encoding image");
-            return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified);
+            // A completed waiter must not remove a newer encode for the same path.
+            _inFlightImages.TryRemove(new(cacheFilePath, pending));
+        }
+
+        async Task<(string Path, string? MimeType, DateTime DateModified)> GetOrEncodeImageAsync()
+        {
+            try
+            {
+                if (!File.Exists(cacheFilePath))
+                {
+                    _warmRenditions.Remove(cacheFilePath);
+
+                    // Publish the shared task before reading the original and entering the synchronous encoder.
+                    await Task.Yield();
+
+                    // Original file doesn't exist, so there is nothing to resize.
+                    if (!File.Exists(originalImagePath))
+                    {
+                        return (originalImagePath, mimeType, dateModified);
+                    }
+
+                    string resultPath;
+
+                    // Limit number of parallel (more precisely: concurrent) image encodings to prevent a high memory usage
+                    using (await _parallelEncodingLimit.LockAsync().ConfigureAwait(false))
+                    {
+                        resultPath = _imageEncoder.EncodeImage(originalImagePath, dateModified, cacheFilePath, autoOrient, orientation, quality, options, outputFormat);
+                    }
+
+                    if (string.Equals(resultPath, originalImagePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified);
+                    }
+                }
+
+                return (cacheFilePath, outputFormat.GetMimeType(), _fileSystem.GetLastWriteTimeUtc(cacheFilePath));
+            }
+            catch (Exception ex)
+            {
+                // If it fails for whatever reason, return the original image
+                _logger.LogError(ex, "Error encoding image");
+                return (originalImagePath, MimeTypes.GetMimeType(originalImagePath), dateModified);
+            }
         }
     }
 
@@ -544,7 +638,10 @@ public sealed class ImageProcessor : IImageProcessor, IDisposable
         }
 
         _parallelEncodingLimit?.Dispose();
+        _warmRenditions.Dispose();
 
         _disposed = true;
     }
+
+    private readonly record struct WarmRendition(string? MimeType, DateTime DateModified, byte[] Bytes);
 }

@@ -1,0 +1,15 @@
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-12-24. -->
+<!-- Disk image window background, in the download page's colors. The window shows the top 660x480;
+     the extra height keeps the paper color under any title bar height. Icon centers are set in render-art.py. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="520" viewBox="0 0 660 520">
+  <rect width="660" height="520" fill="#f6f4ed"/>
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" text-anchor="middle">
+    <text x="330" y="68" font-size="32" font-weight="600" letter-spacing="-1" fill="#172c28">Drag Showcellar to Applications</text>
+    <text x="330" y="100" font-size="15" fill="#52615b">Then open it from your Applications folder.</text>
+  </g>
+  <path d="M150 300H510" stroke="#d7dcd1" stroke-width="1"/>
+  <g fill="none" stroke="#ca5d3a" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M262 206H396"/>
+    <path d="M376 186l22 20-22 20"/>
+  </g>
+</svg>

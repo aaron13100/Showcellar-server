@@ -1,6 +1,9 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-23, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-11-29, 2026-12-10, 2026-12-23.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +26,7 @@ using MediaBrowser.Model.IO;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Api.Controllers;
 
@@ -38,6 +42,7 @@ public class ItemUpdateController : BaseJellyfinApiController
     private readonly ILocalizationManager _localizationManager;
     private readonly IFileSystem _fileSystem;
     private readonly IServerConfigurationManager _serverConfigurationManager;
+    private readonly ILogger<ItemUpdateController> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ItemUpdateController"/> class.
@@ -47,18 +52,21 @@ public class ItemUpdateController : BaseJellyfinApiController
     /// <param name="providerManager">Instance of the <see cref="IProviderManager"/> interface.</param>
     /// <param name="localizationManager">Instance of the <see cref="ILocalizationManager"/> interface.</param>
     /// <param name="serverConfigurationManager">Instance of the <see cref="IServerConfigurationManager"/> interface.</param>
+    /// <param name="logger">Instance of the <see cref="ILogger{ItemUpdateController}"/> interface.</param>
     public ItemUpdateController(
         IFileSystem fileSystem,
         ILibraryManager libraryManager,
         IProviderManager providerManager,
         ILocalizationManager localizationManager,
-        IServerConfigurationManager serverConfigurationManager)
+        IServerConfigurationManager serverConfigurationManager,
+        ILogger<ItemUpdateController> logger)
     {
         _libraryManager = libraryManager;
         _providerManager = providerManager;
         _localizationManager = localizationManager;
         _fileSystem = fileSystem;
         _serverConfigurationManager = serverConfigurationManager;
+        _logger = logger;
     }
 
     /// <summary>
@@ -80,16 +88,130 @@ public class ItemUpdateController : BaseJellyfinApiController
             return NotFound();
         }
 
+        var updatedPath = GetValidatedVideoPathUpdate(item, request, out var pathError);
+        if (pathError is not null)
+        {
+            return BadRequest(pathError);
+        }
+
         var newLockData = request.LockData ?? false;
         var isLockedChanged = item.IsLocked != newLockData;
+        await ApplyItemUpdateAsync(item, request, isLockedChanged, updatedPath).ConfigureAwait(false);
+        if (updatedPath is not null)
+        {
+            _providerManager.QueueRefresh(
+                item.Id,
+                new MetadataRefreshOptions(new DirectoryService(_fileSystem))
+                {
+                    MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+                    ReplaceAllMetadata = false
+                },
+                RefreshPriority.High);
+        }
 
+        return NoContent();
+    }
+
+    private string? GetValidatedVideoPathUpdate(BaseItem item, BaseItemDto request, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(request.Path)
+            || string.Equals(request.Path, item.Path, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (item is not Video)
+        {
+            error = "Only a video library record can be moved to another media path.";
+            return null;
+        }
+
+        if (!Path.IsPathFullyQualified(request.Path)
+            || (Uri.TryCreate(request.Path, UriKind.Absolute, out var uri) && (!uri.IsFile || uri.IsUnc)))
+        {
+            error = "The new media path must be a fully qualified local file path.";
+            return null;
+        }
+
+        string destination;
+        try
+        {
+            destination = Path.GetFullPath(request.Path);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            error = $"The new media path is invalid: {exception.Message}";
+            return null;
+        }
+
+        var pathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (item.Path is not null && string.Equals(Path.GetFullPath(item.Path), destination, pathComparison))
+        {
+            return null;
+        }
+
+        var isInsideLibrary = _libraryManager.GetVirtualFolders()
+            .SelectMany(folder => folder.Locations)
+            .Where(location => Path.IsPathFullyQualified(location))
+            .Select(Path.GetFullPath)
+            .Any(location =>
+            {
+                var relative = Path.GetRelativePath(location, destination);
+                return !Path.IsPathRooted(relative)
+                    && !string.Equals(relative, "..", pathComparison)
+                    && !relative.StartsWith(".." + Path.DirectorySeparatorChar, pathComparison)
+                    && !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, pathComparison);
+            });
+        if (!isInsideLibrary)
+        {
+            error = "The new media path must be inside an existing library location.";
+            return null;
+        }
+
+        if (!_fileSystem.FileExists(destination))
+        {
+            error = "The new media file does not exist.";
+            return null;
+        }
+
+        var occupiedItems = _libraryManager.GetItemList(new InternalItemsQuery
+        {
+            Path = destination,
+            Recursive = true,
+            IncludeOwnedItems = true,
+            GroupByPresentationUniqueKey = false,
+            EnableTotalRecordCount = false
+        });
+        if (occupiedItems.Any(existing => !existing.Id.Equals(item.Id)))
+        {
+            error = "The new media path is already assigned to another library record.";
+            return null;
+        }
+
+        return destination;
+    }
+
+    private async Task ApplyItemUpdateAsync(BaseItem item, BaseItemDto request, bool isLockedChanged, string? updatedPath)
+    {
+        var newLockData = request.LockData ?? false;
         var series = item as Series;
         var displayOrderChanged = series is not null && !string.Equals(
             series.DisplayOrder ?? string.Empty,
             request.DisplayOrder ?? string.Empty,
             StringComparison.OrdinalIgnoreCase);
 
-        // Do this first so that metadata savers can pull the updates from the database.
+        // Debug-only phase boundaries (c266): a start line precedes every await so a
+        // request stuck in one phase is still attributable when no completion line follows.
+        var requestStart = Stopwatch.GetTimestamp();
+        var phaseStart = requestStart;
+        _logger.LogDebug(
+            "Item update phase people start: item={ItemId} kind={Kind} hasPeople={HasPeople}",
+            item.Id,
+            item.GetType().Name,
+            request.People is not null);
         if (request.People is not null)
         {
             _libraryManager.UpdatePeople(
@@ -102,20 +224,52 @@ public class ItemUpdateController : BaseJellyfinApiController
                 }).ToList());
         }
 
+        _logger.LogDebug(
+            "Item update phase people done: item={ItemId} phaseMs={PhaseMs} totalMs={TotalMs}",
+            item.Id,
+            Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+            Stopwatch.GetElapsedTime(requestStart).TotalMilliseconds);
+
+        phaseStart = Stopwatch.GetTimestamp();
+        _logger.LogDebug("Item update phase descendants start: item={ItemId}", item.Id);
         await UpdateItem(request, item).ConfigureAwait(false);
+        _logger.LogDebug(
+            "Item update phase descendants done: item={ItemId} phaseMs={PhaseMs} totalMs={TotalMs}",
+            item.Id,
+            Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+            Stopwatch.GetElapsedTime(requestStart).TotalMilliseconds);
+        if (updatedPath is not null && item is Video video)
+        {
+            video.Path = updatedPath;
+            video.IngestState = Jellyfin.Database.Implementations.Enums.IngestState.Pending;
+            video.PlaybackReadiness = Jellyfin.Database.Implementations.Enums.PlaybackReadiness.Pending;
+            video.PlaybackReadyObjectIdentity = null;
+            video.PlaybackReadyAlgorithmVersion = null;
+        }
 
         item.OnMetadataChanged();
+        phaseStart = Stopwatch.GetTimestamp();
+        _logger.LogDebug("Item update phase root repository start: item={ItemId}", item.Id);
+        await item.UpdateToRepositoryAsync(
+            updatedPath is null ? ItemUpdateType.MetadataEdit : ItemUpdateType.MetadataImport,
+            CancellationToken.None).ConfigureAwait(false);
+        _logger.LogDebug(
+            "Item update phase root repository done: item={ItemId} phaseMs={PhaseMs} totalMs={TotalMs}",
+            item.Id,
+            Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+            Stopwatch.GetElapsedTime(requestStart).TotalMilliseconds);
 
-        await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-
-        if (isLockedChanged && item.IsFolder)
+        if (isLockedChanged && item is Folder folder)
         {
-            var folder = (Folder)item;
-
-            foreach (var child in folder.GetRecursiveChildren())
+            foreach (var siblings in folder.GetRecursiveChildren().GroupBy(child => child.GetParent()))
             {
-                child.IsLocked = newLockData;
-                await child.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
+                var children = siblings.ToArray();
+                foreach (var child in children)
+                {
+                    child.IsLocked = newLockData;
+                }
+
+                await _libraryManager.UpdateItemsAsync(children, siblings.Key, ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
             }
         }
 
@@ -131,8 +285,6 @@ public class ItemUpdateController : BaseJellyfinApiController
                 },
                 RefreshPriority.High);
         }
-
-        return NoContent();
     }
 
     /// <summary>
@@ -288,97 +440,41 @@ public class ItemUpdateController : BaseJellyfinApiController
         item.PremiereDate = request.PremiereDate.HasValue ? NormalizeDateTime(request.PremiereDate.Value) : null;
         item.ProductionYear = request.ProductionYear;
 
+        // The stored row and the cached item differ after a save that failed part way, and
+        // descendants may hold either, so rating and tag changes are measured against both.
+        var storedItem = _libraryManager.RetrieveItem(item.Id) ?? item;
+        string?[] previousOfficialRatings = [item.OfficialRating, storedItem.OfficialRating];
+        string?[] previousCustomRatings = [item.CustomRating, storedItem.CustomRating];
         request.OfficialRating = string.IsNullOrWhiteSpace(request.OfficialRating) ? null : request.OfficialRating;
         item.OfficialRating = request.OfficialRating;
         item.CustomRating = request.CustomRating;
 
-        var currentTags = item.Tags;
+        var cachedTags = item.Tags;
+        var storedTags = storedItem.Tags;
         var newTags = request.Tags.Select(t => t.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var removedTags = currentTags.Except(newTags).ToList();
-        var addedTags = newTags.Except(currentTags).ToList();
+        var removedTags = storedTags.Union(cachedTags).Except(newTags).ToList();
+        var addedTags = newTags.Except(storedTags.Intersect(cachedTags)).ToList();
         item.Tags = newTags;
 
         if (item is Series rseries)
         {
             foreach (var season in rseries.Children.OfType<Season>())
             {
-                season.SeriesName = rseries.Name;
-
-                if (!season.LockedFields.Contains(MetadataField.OfficialRating))
+                if (Inherit(season, item))
                 {
-                    season.OfficialRating = request.OfficialRating;
+                    await season.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
                 }
 
-                season.CustomRating = request.CustomRating;
-
-                if (!season.LockedFields.Contains(MetadataField.Tags))
-                {
-                    season.Tags = season.Tags.Concat(addedTags).Except(removedTags).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                }
-
-                season.OnMetadataChanged();
-                await season.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-
-                foreach (var ep in season.Children.OfType<Episode>())
-                {
-                    ep.SeriesName = rseries.Name;
-
-                    if (!ep.LockedFields.Contains(MetadataField.OfficialRating))
-                    {
-                        ep.OfficialRating = request.OfficialRating;
-                    }
-
-                    ep.CustomRating = request.CustomRating;
-
-                    if (!ep.LockedFields.Contains(MetadataField.Tags))
-                    {
-                        ep.Tags = ep.Tags.Concat(addedTags).Except(removedTags).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                    }
-
-                    ep.OnMetadataChanged();
-                    await ep.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-                }
+                await InheritAllAsync(season.Children.OfType<Episode>(), season).ConfigureAwait(false);
             }
         }
         else if (item is Season season)
         {
-            foreach (var ep in season.Children.OfType<Episode>())
-            {
-                if (!ep.LockedFields.Contains(MetadataField.OfficialRating))
-                {
-                    ep.OfficialRating = request.OfficialRating;
-                }
-
-                ep.CustomRating = request.CustomRating;
-
-                if (!ep.LockedFields.Contains(MetadataField.Tags))
-                {
-                    ep.Tags = ep.Tags.Concat(addedTags).Except(removedTags).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                }
-
-                ep.OnMetadataChanged();
-                await ep.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-            }
+            await InheritAllAsync(season.Children.OfType<Episode>(), season).ConfigureAwait(false);
         }
         else if (item is MusicAlbum album)
         {
-            foreach (BaseItem track in album.Children)
-            {
-                if (!track.LockedFields.Contains(MetadataField.OfficialRating))
-                {
-                    track.OfficialRating = request.OfficialRating;
-                }
-
-                track.CustomRating = request.CustomRating;
-
-                if (!track.LockedFields.Contains(MetadataField.Tags))
-                {
-                    track.Tags = track.Tags.Concat(addedTags).Except(removedTags).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                }
-
-                track.OnMetadataChanged();
-                await track.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
-            }
+            await InheritAllAsync(album.Children, album).ConfigureAwait(false);
         }
 
         if (request.ProductionLocations is not null)
@@ -464,7 +560,76 @@ public class ItemUpdateController : BaseJellyfinApiController
                     break;
                 }
         }
+
+        // The values an edit passes down to descendants, comparable as one value.
+        static (string OfficialRating, string CustomRating, string SeriesName, string Tags, int? Rating, int? SubRating) InheritedState(BaseItem entry)
+            => (
+                entry.OfficialRating ?? string.Empty,
+                entry.CustomRating ?? string.Empty,
+                (entry as IHasSeries)?.SeriesName ?? string.Empty,
+                string.Join('|', entry.Tags),
+                entry.InheritedParentalRatingValue,
+                entry.InheritedParentalRatingSubValue);
+
+        // Applies the edited item's inherited fields to a descendant and reports whether it
+        // has to be written. Writing costs a metadata file and a database save each, so a
+        // descendant is skipped when the cached item and its stored row both already hold
+        // the result. Either one alone can be stale after a save that failed.
+        bool Inherit(BaseItem child, BaseItem parent)
+        {
+            var before = InheritedState(child);
+
+            if (item is Series && child is IHasSeries inSeries)
+            {
+                inSeries.SeriesName = item.Name;
+            }
+
+            if (!child.LockedFields.Contains(MetadataField.OfficialRating))
+            {
+                child.OfficialRating = GetPropagatedRating(child.OfficialRating, parent.OfficialRating, previousOfficialRatings, request.OfficialRating);
+            }
+
+            child.CustomRating = GetPropagatedRating(child.CustomRating, parent.CustomRating, previousCustomRatings, request.CustomRating);
+
+            if (!child.LockedFields.Contains(MetadataField.Tags))
+            {
+                child.Tags = child.Tags.Concat(addedTags).Except(removedTags).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            }
+
+            child.OnMetadataChanged();
+
+            var wanted = InheritedState(child);
+            return before != wanted
+                || _libraryManager.RetrieveItem(child.Id) is not { } stored
+                || InheritedState(stored) != wanted;
+        }
+
+        async Task InheritAllAsync(IEnumerable<BaseItem> children, BaseItem parent)
+        {
+            var changed = children.Where(child => Inherit(child, parent)).ToArray();
+            if (changed.Length > 0)
+            {
+                await _libraryManager.UpdateItemsAsync(changed, parent, ItemUpdateType.MetadataEdit, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
     }
+
+    /// <summary>
+    /// Gets the rating a descendant should carry after the edited item's rating changed. A descendant with no rating,
+    /// or with one of the edited item's previous ratings, follows the change when its parent has the new rating.
+    /// A descendant with a rating of its own, or any descendant when the rating did not change, keeps its rating.
+    /// </summary>
+    private static string? GetPropagatedRating(string? childRating, string? parentRating, string?[] previousRatings, string? newRating)
+    {
+        var ratingChanged = Array.Exists(previousRatings, previous => !SameRating(previous, newRating));
+        var parentFollows = SameRating(parentRating, newRating);
+        var childFollows = string.IsNullOrEmpty(childRating) || Array.Exists(previousRatings, previous => SameRating(previous, childRating));
+
+        return ratingChanged && parentFollows && childFollows ? newRating : childRating;
+    }
+
+    private static bool SameRating(string? first, string? second)
+        => string.Equals(first ?? string.Empty, second ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
     private SeriesStatus? GetSeriesStatus(BaseItemDto item)
     {

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-10.
 #nullable disable
 
 #pragma warning disable CA1002, CS1591
@@ -104,6 +105,17 @@ namespace MediaBrowser.Providers.MediaInfo
                 return Task.FromResult(false);
             }
 
+            // The probe asks for subtitles before remote metadata has identified a new item. A search on
+            // only a title and year then returns the best guess for whatever film shares them, and that file
+            // was saved under this item's name. Automated downloads wait until the item is identified; the
+            // daily "Download missing subtitles" task runs after metadata and fetches them then. A search the
+            // user starts is theirs to judge and goes ahead.
+            if (isAutomated && !IsIdentifiedForSubtitleSearch(video))
+            {
+                _logger.LogDebug("Deferring automated subtitle download for {Path}: the item is not identified yet", video.Path);
+                return Task.FromResult(false);
+            }
+
             return DownloadSubtitles(
                 video,
                 mediaStreams,
@@ -117,6 +129,18 @@ namespace MediaBrowser.Providers.MediaInfo
                 isAutomated,
                 cancellationToken);
         }
+
+        /// <summary>
+        /// Whether a subtitle search can name this exact item: a movie by its IMDb or TMDb id, an episode
+        /// by its series, season and episode number.
+        /// </summary>
+        private static bool IsIdentifiedForSubtitleSearch(Video video) => video switch
+        {
+            Episode episode => !string.IsNullOrWhiteSpace(episode.SeriesName)
+                && episode.ParentIndexNumber.HasValue
+                && episode.IndexNumber.HasValue,
+            _ => video.HasProviderId(MetadataProvider.Imdb) || video.HasProviderId(MetadataProvider.Tmdb)
+        };
 
         private async Task<bool> DownloadSubtitles(
             Video video,

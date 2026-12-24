@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-23.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -8,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Emby.Server.Implementations.Serialization;
 using Jellyfin.Database.Implementations;
+using Jellyfin.Database.Providers.Sqlite;
 using Jellyfin.Server.Implementations.SystemBackupService;
 using Jellyfin.Server.Migrations.Stages;
 using Jellyfin.Server.ServerSetupApp;
@@ -132,6 +134,14 @@ internal class JellyfinMigrationService
         }
         else
         {
+            // Only a media server start is refused. A MigrateSystem run is left to the migrations, which another database
+            // provider may rely on to initialise its database, and a restore replaces the database later, in StartServer.
+            var startupMode = startupOptions.StartupMode ?? Configuration.StartupMode.MediaServer;
+            if (startupMode == Configuration.StartupMode.MediaServer && string.IsNullOrWhiteSpace(startupOptions.RestoreArchive))
+            {
+                await EnsureExistingDatabaseAsync(appPaths, logger).ConfigureAwait(false);
+            }
+
             // migrate any existing migration.xml files
             var migrationConfigPath = Path.Join(appPaths.ConfigurationDirectoryPath, "migrations.xml");
             var migrationOptions = File.Exists(migrationConfigPath)
@@ -183,12 +193,67 @@ internal class JellyfinMigrationService
         }
     }
 
-    public async Task MigrateStepAsync(JellyfinMigrationStageTypes stage, IServiceProvider? serviceProvider)
+    /// <summary>
+    /// Stops the startup of a server that has been set up before but whose database is missing or empty. Running the migrations
+    /// against such a database fails part way through, and seeding it would leave a server nobody can log in to.
+    /// </summary>
+    private async Task EnsureExistingDatabaseAsync(IApplicationPaths appPaths, ILogger logger)
+    {
+        string? problem = null;
+        var dbContext = await _dbContextFactory.CreateDbContextAsync().ConfigureAwait(false);
+        await using (dbContext.ConfigureAwait(false))
+        {
+            var databaseCreator = dbContext.Database.GetService<IDatabaseCreator>() as IRelationalDatabaseCreator
+                ?? throw new InvalidOperationException("Jellyfin does only support relational databases.");
+
+            // Check existence first: opening a connection to a missing SQLite database creates an empty file.
+            if (!await databaseCreator.ExistsAsync().ConfigureAwait(false))
+            {
+                problem = "the database does not exist";
+            }
+            else
+            {
+                var historyRepository = dbContext.GetService<IHistoryRepository>();
+                if (!await historyRepository.ExistsAsync().ConfigureAwait(false))
+                {
+                    problem = "the database has no migration history";
+                }
+                else if ((await historyRepository.GetAppliedMigrationsAsync().ConfigureAwait(false)).Count == 0)
+                {
+                    problem = "the migration history of the database is empty";
+                }
+            }
+        }
+
+        if (problem is null)
+        {
+            return;
+        }
+
+        var message = string.Format(
+            CultureInfo.InvariantCulture,
+            "This server has been set up before (IsStartupWizardCompleted is true in {0}), but {1}. The server will not start an existing setup with an empty database. "
+            + "To continue, either restore the previous database; or start over and keep this server's settings by setting IsStartupWizardCompleted to false in {0} "
+            + "(users, watch history and everything else stored in the database will not come back); or set up a new server with empty configuration and data directories.",
+            appPaths.SystemConfigurationFilePath,
+            problem);
+        logger.LogCritical("{Message}", message);
+        throw new InvalidOperationException(message);
+    }
+
+    /// <summary>
+    /// Runs the pending migrations of a stage.
+    /// </summary>
+    /// <param name="stage">The stage to run.</param>
+    /// <param name="serviceProvider">The service provider.</param>
+    /// <param name="stopRequested">Ends the run between two migrations. A running migration is never interrupted.</param>
+    /// <returns>A task.</returns>
+    public async Task MigrateStepAsync(JellyfinMigrationStageTypes stage, IServiceProvider serviceProvider, CancellationToken stopRequested = default)
     {
         var logger = _startupLogger.With(_loggerFactory.CreateLogger<JellyfinMigrationService>()).BeginGroup($"Migrate stage {stage}.");
         ICollection<CodeMigration> migrationStage = (Migrations.FirstOrDefault(e => e.Stage == stage) as ICollection<CodeMigration>) ?? [];
 
-        var dbContext = await _dbContextFactory.CreateDbContextAsync().ConfigureAwait(false);
+        var dbContext = await _dbContextFactory.CreateDbContextAsync(CancellationToken.None).ConfigureAwait(false);
         await using (dbContext.ConfigureAwait(false))
         {
             var historyRepository = dbContext.GetService<IHistoryRepository>();
@@ -197,7 +262,7 @@ internal class JellyfinMigrationService
 
             do
             { // migrations may alter the migration state. Reevaluate the applicable migrations after every stage ran until there are no more to apply.
-                var appliedMigrations = await historyRepository.GetAppliedMigrationsAsync().ConfigureAwait(false);
+                var appliedMigrations = await historyRepository.GetAppliedMigrationsAsync(CancellationToken.None).ConfigureAwait(false);
                 var pendingCodeMigrations = migrationStage
                     .Where(e => appliedMigrations.All(f => f.MigrationId != e.BuildCodeMigrationId()))
                     .Select(e => (Key: e.BuildCodeMigrationId(), Migration: new InternalCodeMigration(e, serviceProvider, dbContext)))
@@ -213,11 +278,14 @@ internal class JellyfinMigrationService
 
                 (string Key, IInternalMigration Migration)[] pendingMigrations = [.. pendingCodeMigrations, .. pendingDatabaseMigrations];
                 logger.LogInformation("There are {Pending} migrations for stage {Stage}.", pendingCodeMigrations.Length, stage);
-                migrations = pendingMigrations.OrderBy(e => e.Key).ToArray();
+                migrations = pendingMigrations.OrderBy(e => e.Key, StringComparer.Ordinal).ToArray();
 
                 var migrationIndex = 0;
                 foreach (var item in migrations)
                 {
+                    // Outside the try below: stopping here is not a failed migration and must not roll anything back.
+                    stopRequested.ThrowIfCancellationRequested();
+
                     // Surface generic "Running migration X of Y" progress in the always-visible startup UI header.
                     SetupServer.ReportActivity(StartupActivity.Migration(++migrationIndex, migrations.Length));
                     var migrationLogger = logger.With(_loggerFactory.CreateLogger(item.Migration.GetType().Name)).BeginGroup($"{item.Key}");
@@ -240,7 +308,11 @@ internal class JellyfinMigrationService
                                 try
                                 {
                                     var libraryDbPath = Path.Combine(_applicationPaths.DataPath, DbFilename);
-                                    File.Move(_backupKey.LibraryDb, libraryDbPath, true);
+                                    // Restore uses the same validated, transaction-committed transfer as
+                                    // RestoreBackupFast; a bare move-over could replay a stale WAL over
+                                    // the restored file (t_261003_173359_838).
+                                    await dbContext.Database.CloseConnectionAsync().ConfigureAwait(false);
+                                    ValidatedSqliteFileTransfer.RestoreOver(_backupKey.LibraryDb, libraryDbPath, CancellationToken.None);
                                 }
                                 catch (Exception inner)
                                 {
@@ -253,6 +325,11 @@ internal class JellyfinMigrationService
                                 migrationLogger.LogInformation("Attempt to rollback JellyfinDb.");
                                 try
                                 {
+                                    // RestoreBackupFast atomically changes the database file generation.
+                                    // Close this migration context first so it cannot retain the failed
+                                    // generation while the provider clears pooled handles and installs the
+                                    // validated backup.
+                                    await dbContext.Database.CloseConnectionAsync().ConfigureAwait(false);
                                     await _jellyfinDatabaseProvider.RestoreBackupFast(_backupKey.JellyfinDb, CancellationToken.None).ConfigureAwait(false);
                                 }
                                 catch (Exception inner)
@@ -370,7 +447,7 @@ internal class JellyfinMigrationService
                         try
                         {
                             logger.LogInformation("Backing up {Library} to {BackupPath}", DbFilename, bakPath);
-                            File.Copy(libraryDbPath, bakPath);
+                            ValidatedSqliteFileTransfer.WriteSnapshot(libraryDbPath, bakPath, CancellationToken.None);
                             _backupKey = (bakPath, _backupKey.JellyfinDb, _backupKey.FullBackup);
                             logger.LogInformation("{Library} backed up to {BackupPath}", DbFilename, bakPath);
                             break;
@@ -427,10 +504,10 @@ internal class JellyfinMigrationService
     private class InternalCodeMigration : IInternalMigration
     {
         private readonly CodeMigration _codeMigration;
-        private readonly IServiceProvider? _serviceProvider;
+        private readonly IServiceProvider _serviceProvider;
         private JellyfinDbContext _dbContext;
 
-        public InternalCodeMigration(CodeMigration codeMigration, IServiceProvider? serviceProvider, JellyfinDbContext dbContext)
+        public InternalCodeMigration(CodeMigration codeMigration, IServiceProvider serviceProvider, JellyfinDbContext dbContext)
         {
             _codeMigration = codeMigration;
             _serviceProvider = serviceProvider;
@@ -460,8 +537,18 @@ internal class JellyfinMigrationService
 
         public async Task PerformAsync(IStartupLogger logger)
         {
+            // MigrateAsync(id) also reverts every applied migration with a later id. A database that already ran later ones
+            // (SlopTank's own, or those of a newer Jellyfin) must keep them, so never target less than the last applied one.
+            var knownMigrations = _jellyfinDbContext.GetService<IMigrationsAssembly>().Migrations;
+            var appliedMigrations = await _jellyfinDbContext.GetService<IHistoryRepository>().GetAppliedMigrationsAsync().ConfigureAwait(false);
+            var target = appliedMigrations
+                .Select(e => e.MigrationId)
+                .Where(knownMigrations.ContainsKey)
+                .Append(_databaseMigrationInfo.Key)
+                .Max(StringComparer.Ordinal);
+
             var migrator = _jellyfinDbContext.GetService<IMigrator>();
-            await migrator.MigrateAsync(_databaseMigrationInfo.Key).ConfigureAwait(false);
+            await migrator.MigrateAsync(target).ConfigureAwait(false);
         }
     }
 }

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 #nullable disable
 
 using System;
@@ -63,12 +64,12 @@ public class PlaylistItemsProvider : ILocalMetadataProvider<Playlist>,
                 Path = info.Path
             }
         };
-        Fetch(result);
+        Fetch(result, directoryService);
 
         return Task.FromResult(result);
     }
 
-    private void Fetch(MetadataResult<Playlist> result)
+    private void Fetch(MetadataResult<Playlist> result, IDirectoryService directoryService)
     {
         var item = result.Item;
         var path = item.Path;
@@ -83,7 +84,7 @@ public class PlaylistItemsProvider : ILocalMetadataProvider<Playlist>,
             return;
         }
 
-        var items = GetItems(path, extension).ToArray();
+        var items = GetItems(path, extension, directoryService).ToArray();
         if (items.Length > 0)
         {
             result.HasMetadata = true;
@@ -93,7 +94,7 @@ public class PlaylistItemsProvider : ILocalMetadataProvider<Playlist>,
         return;
     }
 
-    private IEnumerable<LinkedChild> GetItems(string path, string extension)
+    private IEnumerable<LinkedChild> GetItems(string path, string extension, IDirectoryService directoryService)
     {
         var libraryRoots = _libraryManager.GetUserRootFolder().Children
                             .OfType<CollectionFolder>()
@@ -106,76 +107,76 @@ public class PlaylistItemsProvider : ILocalMetadataProvider<Playlist>,
         {
             if (string.Equals(".wpl", extension, StringComparison.OrdinalIgnoreCase))
             {
-                return GetWplItems(stream, path, libraryRoots);
+                return GetWplItems(stream, path, libraryRoots, directoryService);
             }
 
             if (string.Equals(".zpl", extension, StringComparison.OrdinalIgnoreCase))
             {
-                return GetZplItems(stream, path, libraryRoots);
+                return GetZplItems(stream, path, libraryRoots, directoryService);
             }
 
             if (string.Equals(".m3u", extension, StringComparison.OrdinalIgnoreCase))
             {
-                return GetM3uItems(stream, path, libraryRoots);
+                return GetM3uItems(stream, path, libraryRoots, directoryService);
             }
 
             if (string.Equals(".m3u8", extension, StringComparison.OrdinalIgnoreCase))
             {
-                return GetM3uItems(stream, path, libraryRoots);
+                return GetM3uItems(stream, path, libraryRoots, directoryService);
             }
 
             if (string.Equals(".pls", extension, StringComparison.OrdinalIgnoreCase))
             {
-                return GetPlsItems(stream, path, libraryRoots);
+                return GetPlsItems(stream, path, libraryRoots, directoryService);
             }
         }
 
         return Enumerable.Empty<LinkedChild>();
     }
 
-    private IEnumerable<LinkedChild> GetPlsItems(Stream stream, string playlistPath, List<string> libraryRoots)
+    private IEnumerable<LinkedChild> GetPlsItems(Stream stream, string playlistPath, List<string> libraryRoots, IDirectoryService directoryService)
     {
         var content = new PlsContent();
         var playlist = content.GetFromStream(stream);
 
         return playlist.PlaylistEntries
-                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots))
+                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots, directoryService))
                 .Where(i => i is not null);
     }
 
-    private IEnumerable<LinkedChild> GetM3uItems(Stream stream, string playlistPath, List<string> libraryRoots)
+    private IEnumerable<LinkedChild> GetM3uItems(Stream stream, string playlistPath, List<string> libraryRoots, IDirectoryService directoryService)
     {
         var content = new M3uContent();
         var playlist = content.GetFromStream(stream);
 
         return playlist.PlaylistEntries
-                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots))
+                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots, directoryService))
                 .Where(i => i is not null);
     }
 
-    private IEnumerable<LinkedChild> GetZplItems(Stream stream, string playlistPath, List<string> libraryRoots)
+    private IEnumerable<LinkedChild> GetZplItems(Stream stream, string playlistPath, List<string> libraryRoots, IDirectoryService directoryService)
     {
         var content = new ZplContent();
         var playlist = content.GetFromStream(stream);
 
         return playlist.PlaylistEntries
-                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots))
+                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots, directoryService))
                 .Where(i => i is not null);
     }
 
-    private IEnumerable<LinkedChild> GetWplItems(Stream stream, string playlistPath, List<string> libraryRoots)
+    private IEnumerable<LinkedChild> GetWplItems(Stream stream, string playlistPath, List<string> libraryRoots, IDirectoryService directoryService)
     {
         var content = new WplContent();
         var playlist = content.GetFromStream(stream);
 
         return playlist.PlaylistEntries
-                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots))
+                .Select(i => GetLinkedChild(i.Path, playlistPath, libraryRoots, directoryService))
                 .Where(i => i is not null);
     }
 
-    private LinkedChild GetLinkedChild(string itemPath, string playlistPath, List<string> libraryRoots)
+    private LinkedChild GetLinkedChild(string itemPath, string playlistPath, List<string> libraryRoots, IDirectoryService directoryService)
     {
-        if (TryResolvePlaylistItem(itemPath, playlistPath, libraryRoots, out var item))
+        if (TryResolvePlaylistItem(itemPath, playlistPath, libraryRoots, directoryService, out var item))
         {
             return new LinkedChild
             {
@@ -187,21 +188,17 @@ public class PlaylistItemsProvider : ILocalMetadataProvider<Playlist>,
         return null;
     }
 
-    private bool TryResolvePlaylistItem(string itemPath, string playlistPath, List<string> libraryPaths, out BaseItem item)
+    private bool TryResolvePlaylistItem(string itemPath, string playlistPath, List<string> libraryPaths, IDirectoryService directoryService, out BaseItem item)
     {
         item = null;
         string pathToCheck = _fileSystem.MakeAbsolutePath(Path.GetDirectoryName(playlistPath), itemPath);
-        if (!File.Exists(pathToCheck))
-        {
-            return false;
-        }
-
         foreach (var libraryPath in libraryPaths)
         {
             if (pathToCheck.StartsWith(libraryPath, StringComparison.OrdinalIgnoreCase))
             {
                 item = _libraryManager.FindByPath(pathToCheck, null);
-                return item is not null;
+                // An entry on an offline drive stays in the playlist: not finding it there does not show it is gone.
+                return item is not null && (File.Exists(pathToCheck) || item.IsInUnreadableLibraryLocation(directoryService));
             }
         }
 

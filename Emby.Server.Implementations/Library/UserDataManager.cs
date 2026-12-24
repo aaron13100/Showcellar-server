@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-07, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-12, 2026-11-15, 2026-12-12, 2026-12-13, 2026-12-24.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -11,6 +12,7 @@ using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
@@ -23,7 +25,7 @@ namespace Emby.Server.Implementations.Library
     /// <summary>
     /// Class UserDataManager.
     /// </summary>
-    public class UserDataManager : IUserDataManager
+    public partial class UserDataManager : IUserDataManager
     {
         private readonly IServerConfigurationManager _config;
         private readonly IDbContextFactory<JellyfinDbContext> _repository;
@@ -51,6 +53,34 @@ namespace Emby.Server.Implementations.Library
         {
             ArgumentNullException.ThrowIfNull(userData);
 
+            PersistUserData(
+                user,
+                item,
+                reason,
+                current =>
+                {
+                    userData.Key = current.CustomDataKey;
+                    UserDataUpdatePolicy.ApplySnapshot(current, userData, reason);
+                },
+                cancellationToken);
+        }
+
+        /// <inheritdoc />
+        public void SaveUserData(User user, BaseItem item, UpdateUserItemDataDto userDataDto, UserDataSaveReason reason)
+        {
+            ArgumentNullException.ThrowIfNull(userDataDto);
+
+            PersistUserData(
+                user,
+                item,
+                reason,
+                current => UserDataUpdatePolicy.ApplyPatch(current, userDataDto),
+                CancellationToken.None);
+        }
+
+        private void PersistUserData(User user, BaseItem item, UserDataSaveReason reason, Action<UserData> update, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(user);
             ArgumentNullException.ThrowIfNull(item);
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -60,105 +90,97 @@ namespace Emby.Server.Implementations.Library
             using var dbContext = _repository.CreateDbContext();
             using var transaction = dbContext.Database.BeginTransaction();
 
+            UpdateUserDataRows(dbContext, user, item, keys, update, out var playbackChanged);
+            dbContext.SaveChanges();
+            if (playbackChanged || AlwaysAdvancesPlaybackRevision(reason))
+            {
+                AdvancePlaybackRevision(dbContext, user.Id, item.Id);
+            }
+
+            transaction.Commit();
+            PublishCommittedUserData(dbContext, user, item, keys, reason);
+        }
+
+        private static UserData UpdateUserDataRows(
+            JellyfinDbContext dbContext,
+            User user,
+            BaseItem item,
+            IReadOnlyList<string> keys,
+            Action<UserData> update,
+            out bool playbackChanged)
+        {
+            // Read the item's state after acquiring the existing write transaction. Metadata keys are aliases,
+            // so a newly discovered provider ID inherits the existing state instead of starting another counter.
+            var entries = dbContext.UserData
+                .Where(value => value.ItemId.Equals(item.Id) && value.UserId.Equals(user.Id))
+                .ToDictionary(value => value.CustomDataKey, StringComparer.Ordinal);
+            var canonicalKey = keys[^1];
+            if (!entries.TryGetValue(canonicalKey, out var current))
+            {
+                current = CreateUserDataEntry(user, item, canonicalKey);
+                var previous = FindStoredUserData(entries, keys);
+                if (previous is not null)
+                {
+                    UserDataUpdatePolicy.CopyState(previous, current);
+                }
+
+                entries.Add(canonicalKey, current);
+                dbContext.UserData.Add(current);
+            }
+
+            var before = (current.PlaybackPositionTicks, current.Played, current.PlayCount, current.LastPlayedDate);
+            update(current);
+            playbackChanged = before != (current.PlaybackPositionTicks, current.Played, current.PlayCount, current.LastPlayedDate);
             foreach (var key in keys)
             {
-                userData.Key = key;
-                var userDataEntry = Map(userData, user.Id, item.Id);
-                if (dbContext.UserData.Any(f => f.ItemId == userDataEntry.ItemId && f.UserId == userDataEntry.UserId && f.CustomDataKey == userDataEntry.CustomDataKey))
+                if (!entries.TryGetValue(key, out var userDataEntry))
                 {
-                    dbContext.UserData.Attach(userDataEntry).State = EntityState.Modified;
-                }
-                else
-                {
+                    userDataEntry = CreateUserDataEntry(user, item, key);
+                    entries.Add(key, userDataEntry);
                     dbContext.UserData.Add(userDataEntry);
                 }
             }
 
-            dbContext.SaveChanges();
-            transaction.Commit();
+            // Older provider keys can still appear in cached reads or later reattachment. They name this same item.
+            foreach (var entry in entries.Values)
+            {
+                UserDataUpdatePolicy.CopyState(current, entry);
+            }
 
-            var userId = user.InternalId;
-            var cacheKey = GetCacheKey(userId, item.Id);
-            _cache.AddOrUpdate(cacheKey, userData);
+            return current;
+        }
+
+        private static UserData? FindStoredUserData(IReadOnlyDictionary<string, UserData> entries, IReadOnlyList<string> keys)
+            => entries.GetValueOrDefault(keys[^1])
+                ?? keys.Select(key => entries.GetValueOrDefault(key)).FirstOrDefault(value => value is not null)
+                ?? entries.Values.FirstOrDefault();
+
+        private void PublishCommittedUserData(JellyfinDbContext dbContext, User user, BaseItem item, List<string> keys, UserDataSaveReason reason)
+        {
+            var cacheKey = GetCacheKey(user.Id, item.Id);
             item.UserData = dbContext.UserData.Where(e => e.ItemId == item.Id).AsNoTracking().ToArray(); // rehydrate the cached userdata
+            var savedData = Map(item.UserData.Single(value => value.UserId.Equals(user.Id) && value.CustomDataKey == keys[^1]));
+            _cache.AddOrUpdate(cacheKey, savedData);
 
             UserDataSaved?.Invoke(this, new UserDataSaveEventArgs
             {
                 Keys = keys,
-                UserData = userData,
+                UserData = savedData,
                 SaveReason = reason,
                 UserId = user.Id,
                 Item = item
             });
         }
 
-        /// <inheritdoc />
-        public void SaveUserData(User user, BaseItem item, UpdateUserItemDataDto userDataDto, UserDataSaveReason reason)
-        {
-            ArgumentNullException.ThrowIfNull(user);
-            ArgumentNullException.ThrowIfNull(item);
-            ArgumentNullException.ThrowIfNull(userDataDto);
-
-            var userData = GetUserData(user, item) ?? throw new InvalidOperationException("UserData should not be null.");
-
-            if (userDataDto.PlaybackPositionTicks.HasValue)
+        private static UserData CreateUserDataEntry(User user, BaseItem item, string key)
+            => new()
             {
-                userData.PlaybackPositionTicks = userDataDto.PlaybackPositionTicks.Value;
-            }
-
-            if (userDataDto.PlayCount.HasValue)
-            {
-                userData.PlayCount = userDataDto.PlayCount.Value;
-            }
-
-            if (userDataDto.IsFavorite.HasValue)
-            {
-                userData.IsFavorite = userDataDto.IsFavorite.Value;
-            }
-
-            if (userDataDto.Likes.HasValue)
-            {
-                userData.Likes = userDataDto.Likes.Value;
-            }
-
-            if (userDataDto.Played.HasValue)
-            {
-                userData.Played = userDataDto.Played.Value;
-            }
-
-            if (userDataDto.LastPlayedDate.HasValue)
-            {
-                userData.LastPlayedDate = userDataDto.LastPlayedDate.Value;
-            }
-
-            if (userDataDto.Rating.HasValue)
-            {
-                userData.Rating = userDataDto.Rating.Value;
-            }
-
-            SaveUserData(user, item, userData, reason, CancellationToken.None);
-        }
-
-        private UserData Map(UserItemData dto, Guid userId, Guid itemId)
-        {
-            return new UserData()
-            {
-                ItemId = itemId,
-                CustomDataKey = dto.Key,
+                ItemId = item.Id,
+                UserId = user.Id,
+                CustomDataKey = key,
                 Item = null,
                 User = null,
-                AudioStreamIndex = dto.AudioStreamIndex,
-                IsFavorite = dto.IsFavorite,
-                LastPlayedDate = dto.LastPlayedDate,
-                Likes = dto.Likes,
-                PlaybackPositionTicks = dto.PlaybackPositionTicks,
-                PlayCount = dto.PlayCount,
-                Played = dto.Played,
-                Rating = dto.Rating,
-                UserId = userId,
-                SubtitleStreamIndex = dto.SubtitleStreamIndex,
             };
-        }
 
         private static UserItemData Map(UserData dto)
         {
@@ -185,7 +207,7 @@ namespace Emby.Server.Implementations.Library
 
             foreach (var item in items)
             {
-                var cacheKey = GetCacheKey(user.InternalId, item.Id);
+                var cacheKey = GetCacheKey(user.Id, item.Id);
                 if (_cache.TryGet(cacheKey, out var cachedData))
                 {
                     result[item.Id] = cachedData;
@@ -239,7 +261,7 @@ namespace Emby.Server.Implementations.Library
                     }
 
                     result[item.Id] = userData;
-                    var cacheKey = GetCacheKey(user.InternalId, item.Id);
+                    var cacheKey = GetCacheKey(user.Id, item.Id);
                     _cache.AddOrUpdate(cacheKey, userData);
                 }
             }
@@ -345,12 +367,15 @@ namespace Emby.Server.Implementations.Library
         }
 
         /// <summary>
-        /// Gets the internal key.
+        /// Gets the internal cache key. The key carries the immutable user
+        /// Guid (never the recyclable max-plus-one InternalId), so a user
+        /// created after a deletion can never address a previous owner's
+        /// cached user data.
         /// </summary>
         /// <returns>System.String.</returns>
-        private static string GetCacheKey(long internalUserId, Guid itemId)
+        private static string GetCacheKey(Guid userId, Guid itemId)
         {
-            return internalUserId.ToString(CultureInfo.InvariantCulture) + "-" + itemId.ToString("N", CultureInfo.InvariantCulture);
+            return userId.ToString("N", CultureInfo.InvariantCulture) + "-" + itemId.ToString("N", CultureInfo.InvariantCulture);
         }
 
         /// <inheritdoc />
@@ -413,6 +438,12 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public bool UpdatePlayState(BaseItem item, UserItemData data, long? reportedPositionTicks)
         {
+            return UpdatePlayState(item, data, reportedPositionTicks, null);
+        }
+
+        /// <inheritdoc />
+        public bool UpdatePlayState(BaseItem item, UserItemData data, long? reportedPositionTicks, long? episodeContentEndTicks)
+        {
             var playedToCompletion = false;
 
             var runtimeTicks = item.GetRunTimeTicksForPlayState();
@@ -430,8 +461,13 @@ namespace Emby.Server.Implementations.Library
                     // ignore progress during the beginning
                     positionTicks = 0;
                 }
-                else if (pctIn > _config.Configuration.MaxResumePct || positionTicks >= (runtimeTicks - TimeSpan.TicksPerSecond))
+                else if (pctIn > _config.Configuration.MaxResumePct
+                    || (item is Episode && episodeContentEndTicks is long outroEnd && outroEnd > 0 && positionTicks >= outroEnd)
+                    || positionTicks >= (runtimeTicks - TimeSpan.TicksPerSecond))
                 {
+                    // Crossing the canonical episode content-end boundary (terminal Outro start,
+                    // else the MaxResumePct fallback) marks the episode watched; the Up Next prompt
+                    // is an observable consequence, not the source of truth.
                     // mark as completed close to the end
                     positionTicks = 0;
                     data.Played = playedToCompletion = true;
@@ -506,17 +542,32 @@ namespace Emby.Server.Implementations.Library
 
             foreach (var row in rows)
             {
-                row.AudioStreamIndex = null;
-                row.SubtitleStreamIndex = null;
+                if (!user.RememberAudioSelections)
+                {
+                    row.AudioStreamIndex = null;
+                }
+
+                if (!user.RememberSubtitleSelections)
+                {
+                    row.SubtitleStreamIndex = null;
+                }
             }
 
             dbContext.SaveChanges();
 
-            var cacheKey = GetCacheKey(user.InternalId, item.Id);
+            var cacheKey = GetCacheKey(user.Id, item.Id);
             if (_cache.TryGet(cacheKey, out var cached))
             {
-                cached.AudioStreamIndex = null;
-                cached.SubtitleStreamIndex = null;
+                if (!user.RememberAudioSelections)
+                {
+                    cached.AudioStreamIndex = null;
+                }
+
+                if (!user.RememberSubtitleSelections)
+                {
+                    cached.SubtitleStreamIndex = null;
+                }
+
                 _cache.AddOrUpdate(cacheKey, cached);
             }
 

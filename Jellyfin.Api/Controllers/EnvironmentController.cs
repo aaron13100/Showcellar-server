@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-20.
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
@@ -172,11 +173,17 @@ public class EnvironmentController : BaseJellyfinApiController
     /// Get Default directory browser.
     /// </summary>
     /// <response code="200">Default directory browser returned.</response>
-    /// <returns>Default directory browser.</returns>
+    /// <returns>Default directory browser: the home directory of the account the server runs as, or no path when it has none.</returns>
     [HttpGet("DefaultDirectoryBrowser")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public ActionResult<DefaultDirectoryBrowserInfoDto> GetDefaultDirectoryBrowser()
     {
-        return new DefaultDirectoryBrowserInfoDto();
+        // With no path the folder picker opens on the list of system volumes. Start it in the folder
+        // where a person keeps their media, and fall back to that list only when there is no such folder.
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return new DefaultDirectoryBrowserInfoDto
+        {
+            Path = !string.IsNullOrWhiteSpace(home) && Directory.Exists(home) ? home : null
+        };
     }
 }

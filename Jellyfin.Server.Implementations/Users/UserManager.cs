@@ -1,7 +1,9 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-09, 2026-10-12, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-05, 2026-12-06, 2026-12-23, 2026-12-24.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -51,7 +53,10 @@ namespace Jellyfin.Server.Implementations.Users
         private readonly DefaultPasswordResetProvider _defaultPasswordResetProvider;
         private readonly IServerConfigurationManager _serverConfigurationManager;
 
-        private readonly LockHelper _userLock = new();
+        private readonly LockHelper _userLock;
+        private readonly SemaphoreSlim _authenticationDiscoveryMutex = new(1, 1);
+        private static readonly AsyncLocal<bool> _insideAuthenticationProviderCallback = new();
+        private readonly AsyncKeyedLocker<Guid> _creationLock = new();
 
         /// <summary>
         /// Initializes a new instance of the <see cref="UserManager"/> class.
@@ -75,6 +80,31 @@ namespace Jellyfin.Server.Implementations.Users
             IServerConfigurationManager serverConfigurationManager,
             IEnumerable<IPasswordResetProvider> passwordResetProviders,
             IEnumerable<IAuthenticationProvider> authenticationProviders)
+            : this(
+                dbProvider,
+                eventManager,
+                networkManager,
+                appHost,
+                imageProcessor,
+                logger,
+                serverConfigurationManager,
+                passwordResetProviders,
+                authenticationProviders,
+                null)
+        {
+        }
+
+        internal UserManager(
+            IDbContextFactory<JellyfinDbContext> dbProvider,
+            IEventManager eventManager,
+            INetworkManager networkManager,
+            IApplicationHost appHost,
+            IImageProcessor imageProcessor,
+            ILogger<UserManager> logger,
+            IServerConfigurationManager serverConfigurationManager,
+            IEnumerable<IPasswordResetProvider> passwordResetProviders,
+            IEnumerable<IAuthenticationProvider> authenticationProviders,
+            IUserLockWaitObserver? userLockWaitObserver)
         {
             _dbProvider = dbProvider;
             _eventManager = eventManager;
@@ -86,6 +116,8 @@ namespace Jellyfin.Server.Implementations.Users
 
             _passwordResetProviders = passwordResetProviders.ToList();
             _authenticationProviders = authenticationProviders.ToList();
+
+            _userLock = new LockHelper(userLockWaitObserver);
 
             _invalidAuthProvider = _authenticationProviders.OfType<InvalidAuthProvider>().First();
             _defaultAuthenticationProvider = _authenticationProviders.OfType<DefaultAuthenticationProvider>().First();
@@ -134,8 +166,14 @@ namespace Jellyfin.Server.Implementations.Users
 
         private static IQueryable<User> UserQuery(JellyfinDbContext dbContext)
         {
+            // Split query: Permissions (24 rows per user) and Preferences (13) are two sibling collections,
+            // so one joined query returns their cross product (312 rows for one user, 4 to 7 ms in SQLite)
+            // on every lookup, a request looks the user up 3 to 5 times, and GetUsers() multiplies it by
+            // the number of users. Five small selects return 39 rows per user (0.2 to 0.3 ms). Each later
+            // select sees state at least as new as the user row, so a concurrent write can only make the
+            // result fresher, never staler.
             return dbContext.Users
-                            .AsSingleQuery()
+                            .AsSplitQuery()
                             .Include(user => user.Permissions)
                             .Include(user => user.Preferences)
                             .Include(user => user.AccessSchedules)
@@ -210,6 +248,25 @@ namespace Jellyfin.Server.Implementations.Users
         }
 
         /// <inheritdoc/>
+        public async Task UpdateLastActivityAsync(Guid userId, DateTime activityDate)
+        {
+            var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
+            await using (dbContext.ConfigureAwait(false))
+            {
+                // Writes only this column and leaves RowVersion alone: RowVersion is the optimistic-concurrency token
+                // for edits to a user's content (policy, configuration, password); an activity date is not an edit.
+                int updatedRows = await dbContext.Users
+                    .Where(user => user.Id.Equals(userId))
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(user => user.LastActivityDate, activityDate))
+                    .ConfigureAwait(false);
+                if (updatedRows == 0)
+                {
+                    _logger.LogDebug("Not recording last activity: user {UserId} no longer exists", userId);
+                }
+            }
+        }
+
+        /// <inheritdoc/>
         public async Task UpdateUserAsync(User user)
         {
             using (await _userLock.LockAsync(user.Id).ConfigureAwait(false))
@@ -224,18 +281,28 @@ namespace Jellyfin.Server.Implementations.Users
                         .ConfigureAwait(false)
                         ?? throw new ResourceNotFoundException(nameof(user.Id));
 
-                    dbContext.Entry(dbUser).CurrentValues.SetValues(user);
-                    dbUser.Permissions.Clear();
-                    foreach (var permission in user.Permissions)
+                    if (user.RowVersion != dbUser.RowVersion)
                     {
-                        dbUser.Permissions.Add(new Permission(permission.Kind, permission.Value));
+                        throw new DbUpdateConcurrencyException(
+                            $"The user '{user.Id}' changed from row version {user.RowVersion} to {dbUser.RowVersion} before the update.");
                     }
 
-                    dbUser.Preferences.Clear();
-                    foreach (var preference in user.Preferences)
+                    if (!string.Equals(user.Password, dbUser.Password, StringComparison.Ordinal))
                     {
-                        dbUser.Preferences.Add(new Preference(preference.Kind, preference.Value));
+                        throw new CredentialMutationException(
+                            $"The user '{user.Id}' password can only be changed through ChangePassword.");
                     }
+
+                    string? persistedPassword = dbUser.Password;
+                    uint persistedRowVersion = dbUser.RowVersion;
+
+                    dbContext.Entry(dbUser).CurrentValues.SetValues(user);
+                    dbContext.Entry(dbUser).CurrentValues[nameof(User.Password)] = persistedPassword;
+                    dbContext.Entry(dbUser).CurrentValues[nameof(User.RowVersion)] = persistedRowVersion;
+                    dbContext.Entry(dbUser).Property(value => value.Password).IsModified = false;
+                    dbContext.Entry(dbUser).Property(value => value.RowVersion).IsModified = true;
+                    SyncPermissions(dbUser, user.Permissions);
+                    SyncPreferences(dbUser, user.Preferences);
 
                     dbUser.AccessSchedules.Clear();
                     foreach (var accessSchedule in user.AccessSchedules)
@@ -269,6 +336,60 @@ namespace Jellyfin.Server.Implementations.Users
             }
         }
 
+        private static void SyncPermissions(User dbUser, ICollection<Permission> source)
+        {
+            var incoming = new Dictionary<PermissionKind, bool>();
+            foreach (var permission in source)
+            {
+                incoming[permission.Kind] = permission.Value;
+            }
+
+            foreach (var existing in dbUser.Permissions)
+            {
+                if (incoming.Remove(existing.Kind, out var value))
+                {
+                    // EF only marks the row modified if the value actually differs, so an update that
+                    // touches nothing but the user row - a session activity stamp - writes no children.
+                    existing.Value = value;
+                }
+                else
+                {
+                    dbUser.Permissions.Remove(existing);
+                }
+            }
+
+            foreach (var (kind, value) in incoming)
+            {
+                dbUser.Permissions.Add(new Permission(kind, value));
+            }
+        }
+
+        private static void SyncPreferences(User dbUser, ICollection<Preference> source)
+        {
+            var incoming = new Dictionary<PreferenceKind, string>();
+            foreach (var preference in source)
+            {
+                incoming[preference.Kind] = preference.Value;
+            }
+
+            foreach (var existing in dbUser.Preferences)
+            {
+                if (incoming.Remove(existing.Kind, out var value))
+                {
+                    existing.Value = value;
+                }
+                else
+                {
+                    dbUser.Preferences.Remove(existing);
+                }
+            }
+
+            foreach (var (kind, value) in incoming)
+            {
+                dbUser.Preferences.Add(new Preference(kind, value));
+            }
+        }
+
         internal async Task<User> CreateUserInternalAsync(string name, JellyfinDbContext dbContext)
         {
             // TODO: Remove after user item data is migrated.
@@ -295,30 +416,123 @@ namespace Jellyfin.Server.Implementations.Users
         {
             ThrowIfInvalidUsername(name);
 
+            // Both creation APIs derive InternalId from the same current
+            // maximum, so they must share one allocation lock.
             User newUser;
-            var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
-            await using (dbContext.ConfigureAwait(false))
+            using (await _creationLock.LockAsync(Guid.Empty, true).ConfigureAwait(false))
             {
-#pragma warning disable CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
-                if (await dbContext.Users
-                        .AnyAsync(u => u.NormalizedUsername == name.ToUpperInvariant())
-                        .ConfigureAwait(false))
+                var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
+                await using (dbContext.ConfigureAwait(false))
                 {
-                    throw new ArgumentException(string.Format(
-                        CultureInfo.InvariantCulture,
-                        "A user with the name '{0}' already exists.",
-                        name));
-                }
+#pragma warning disable CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
+                    if (await dbContext.Users
+                            .AnyAsync(u => u.NormalizedUsername == name.ToUpperInvariant())
+                            .ConfigureAwait(false))
+                    {
+                        throw new ArgumentException(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "A user with the name '{0}' already exists.",
+                            name));
+                    }
 #pragma warning restore CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
 
-                newUser = await CreateUserInternalAsync(name, dbContext).ConfigureAwait(false);
+                    newUser = await CreateUserInternalAsync(name, dbContext).ConfigureAwait(false);
 
-                dbContext.Users.Add(newUser);
-                await dbContext.SaveChangesAsync().ConfigureAwait(false);
+                    dbContext.Users.Add(newUser);
+                    await dbContext.SaveChangesAsync().ConfigureAwait(false);
+                }
             }
 
             await _eventManager.PublishAsync(new UserCreatedEventArgs(newUser)).ConfigureAwait(false);
+            return newUser;
+        }
 
+        /// <inheritdoc/>
+        public async Task<User> CreateUserAsync(
+            string name,
+            ProvisionedUserCreationOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfInvalidUsername(name);
+            ArgumentNullException.ThrowIfNull(options);
+            ArgumentException.ThrowIfNullOrWhiteSpace(options.GetPasswordForCreation());
+            if (options.UserId == Guid.Empty)
+            {
+                throw new ArgumentException("A requested user id cannot be empty.", nameof(options));
+            }
+
+            // Every provisioned creation allocates InternalId from the same
+            // current maximum. Serializing only by requested user id lets
+            // distinct external identities race and choose the same value.
+            User newUser;
+            using (await _creationLock.LockAsync(Guid.Empty, true).ConfigureAwait(false))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var dbContext = await _dbProvider.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+                await using (dbContext.ConfigureAwait(false))
+                {
+#pragma warning disable CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
+                    if (await dbContext.Users
+                            .AnyAsync(
+                                u => u.NormalizedUsername == name.ToUpperInvariant()
+                                    || (options.UserId.HasValue && u.Id == options.UserId.Value),
+                                cancellationToken)
+                            .ConfigureAwait(false))
+                    {
+                        throw new ArgumentException(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "A user with the name '{0}' or requested id already exists.",
+                            name));
+                    }
+#pragma warning restore CA1862
+
+                    newUser = await CreateUserInternalAsync(name, dbContext).ConfigureAwait(false);
+                    if (options.UserId is { } requestedId)
+                    {
+                        newUser.Id = requestedId;
+                    }
+
+                // Provider routing, password seal and the caller's initial
+                // policy fields all land on the entity BEFORE the single
+                // SaveChanges below: the insert transaction persists the
+                // complete sealed user, so no reader and no UserCreated
+                // observer can ever see an accessible passwordless row.
+                    if (!string.IsNullOrEmpty(options.AuthenticationProviderId))
+                    {
+                        newUser.AuthenticationProviderId = options.AuthenticationProviderId;
+                    }
+
+                    if (!string.IsNullOrEmpty(options.PasswordResetProviderId))
+                    {
+                        newUser.PasswordResetProviderId = options.PasswordResetProviderId;
+                    }
+
+                // The seal goes through the canonical default-provider
+                // hashing path (the one ChangePassword itself uses), applied
+                // to the in-memory entity inside this same transaction. The
+                // password is required non-empty above: an empty seal is
+                // exactly the passwordless default this overload removes.
+                    await _defaultAuthenticationProvider.ChangePassword(newUser, options.GetPasswordForCreation()).ConfigureAwait(false);
+
+                    if (options.Permissions is not null)
+                    {
+                        foreach (var (kind, value) in options.Permissions)
+                        {
+                            newUser.SetPermission(kind, value);
+                        }
+                    }
+
+                    if (options.EnabledFolders is not null)
+                    {
+                        newUser.SetPreference(PreferenceKind.EnabledFolders, options.EnabledFolders.ToArray());
+                    }
+
+                    dbContext.Users.Add(newUser);
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            await _eventManager.PublishAsync(new UserCreatedEventArgs(newUser)).ConfigureAwait(false);
             return newUser;
         }
 
@@ -494,166 +708,24 @@ namespace Jellyfin.Server.Implementations.Users
             string remoteEndPoint,
             bool isUserSession)
         {
+            if (_insideAuthenticationProviderCallback.Value)
+            {
+                throw new AuthenticationException("Authentication cannot be invoked recursively by an authentication provider.");
+            }
+
             if (string.IsNullOrWhiteSpace(username))
             {
                 _logger.LogInformation("Authentication request without username has been denied (IP: {IP}).", remoteEndPoint);
                 throw new ArgumentNullException(nameof(username));
             }
 
-            bool success;
-            var user = GetUserByName(username);
-            using (await _userLock.LockAsync(user?.Id ?? Guid.Empty).ConfigureAwait(false))
+            var initialUser = GetUserByName(username);
+            if (initialUser is not null)
             {
-                using var dbContext = _dbProvider.CreateDbContext();
-
-                // Reload the user now that we hold the lock so the RowVersion is current.
-                // GetUserByName uses AsNoTracking and the snapshot may be stale if another
-                // write (e.g. a concurrent login) incremented RowVersion after our initial load.
-                if (user is not null)
-                {
-                    user = await UserQuery(dbContext).FirstOrDefaultAsync(e => e.Id == user.Id).ConfigureAwait(false) ?? user;
-                }
-
-                var authResult = await AuthenticateLocalUser(username, password, user)
-                    .ConfigureAwait(false);
-                var authenticationProvider = authResult.AuthenticationProvider;
-                success = authResult.Success;
-
-                if (success && user is not null)
-                {
-                    // refresh the user if the auth provider might have updated it in the auth method.
-                    // this is a hack, this needs removal once the LDAP plugin uses the correct interface to get the user we hand in here and update that one instead.
-                    user = await UserQuery(dbContext).FirstOrDefaultAsync(e => e.Id == user.Id).ConfigureAwait(false);
-                }
-
-                if (user is null)
-                {
-                    string updatedUsername = authResult.Username;
-
-                    if (success
-                        && authenticationProvider is not null
-                        && authenticationProvider is not DefaultAuthenticationProvider)
-                    {
-                        // Trust the username returned by the authentication provider
-                        username = updatedUsername;
-
-                        // Search the database for the user again
-                        // the authentication provider might have created it
-#pragma warning disable CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
-                        user = await UserQuery(dbContext)
-                            .FirstOrDefaultAsync(e => e.NormalizedUsername == username.ToUpperInvariant()).ConfigureAwait(false);
-
-                        if (authenticationProvider is IHasNewUserPolicy hasNewUserPolicy && user is not null)
-                        {
-                            await UpdatePolicyAsync(user.Id, hasNewUserPolicy.GetNewUserPolicy()).ConfigureAwait(false);
-                            user = await UserQuery(dbContext)
-                                .FirstOrDefaultAsync(e => e.NormalizedUsername == username.ToUpperInvariant()).ConfigureAwait(false);
-#pragma warning restore CA1862 // Use the 'StringComparison' method overloads to perform case-insensitive string comparisons
-                        }
-                    }
-                }
-
-                if (success && user is not null && authenticationProvider is not null)
-                {
-                    var providerId = authenticationProvider.GetType().FullName;
-
-                    if (providerId is not null && !string.Equals(providerId, user.AuthenticationProviderId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        await dbContext.Users
-                            .Where(e => e.Id == user.Id)
-                            .ExecuteUpdateAsync(e => e.SetProperty(f => f.AuthenticationProviderId, providerId))
-                            .ConfigureAwait(false);
-                    }
-                }
-
-                if (user is null)
-                {
-                    _logger.LogInformation(
-                        "Authentication request for {UserName} has been denied (IP: {IP}).",
-                        username,
-                        remoteEndPoint);
-                    throw new AuthenticationException("Invalid username or password entered.");
-                }
-
-                if (user.HasPermission(PermissionKind.IsDisabled))
-                {
-                    _logger.LogInformation(
-                        "Authentication request for {UserName} has been denied because this account is currently disabled (IP: {IP}).",
-                        username,
-                        remoteEndPoint);
-                    throw new SecurityException(
-                        $"The {user.Username} account is currently disabled. Please consult with your administrator.");
-                }
-
-                if (!user.HasPermission(PermissionKind.EnableRemoteAccess) &&
-                    !_networkManager.IsInLocalNetwork(remoteEndPoint))
-                {
-                    _logger.LogInformation(
-                        "Authentication request for {UserName} forbidden: remote access disabled and user not in local network (IP: {IP}).",
-                        username,
-                        remoteEndPoint);
-                    throw new SecurityException("Forbidden.");
-                }
-
-                if (!user.IsParentalScheduleAllowed())
-                {
-                    _logger.LogInformation(
-                        "Authentication request for {UserName} is not allowed at this time due parental restrictions (IP: {IP}).",
-                        username,
-                        remoteEndPoint);
-                    throw new SecurityException("User is not allowed access at this time.");
-                }
-
-                // Update LastActivityDate and LastLoginDate, then save
-                if (success)
-                {
-                    if (isUserSession)
-                    {
-                        var date = DateTime.UtcNow;
-                        await dbContext.Users
-                            .Where(e => e.Id == user.Id)
-                            .ExecuteUpdateAsync(e => e
-                                .SetProperty(f => f.LastActivityDate, date)
-                                .SetProperty(f => f.LastLoginDate, date))
-                            .ConfigureAwait(false);
-                    }
-
-                    await dbContext.Users
-                        .Where(e => e.Id == user.Id)
-                        .ExecuteUpdateAsync(e => e.SetProperty(f => f.InvalidLoginAttemptCount, 0))
-                        .ConfigureAwait(false);
-                    _logger.LogInformation("Authentication request for {UserName} has succeeded.", user.Username);
-                }
-                else
-                {
-                    user.InvalidLoginAttemptCount++;
-                    int? maxInvalidLogins = user.LoginAttemptsBeforeLockout;
-                    if (maxInvalidLogins.HasValue && user.InvalidLoginAttemptCount >= maxInvalidLogins)
-                    {
-                        user.SetPermission(PermissionKind.IsDisabled, true);
-                        dbContext.Update(user);
-                        await dbContext.SaveChangesAsync()
-                            .ConfigureAwait(false);
-                        await _eventManager.PublishAsync(new UserLockedOutEventArgs(user)).ConfigureAwait(false);
-                        _logger.LogWarning(
-                            "Disabling user {Username} due to {Attempts} unsuccessful login attempts.",
-                            user.Username,
-                            user.InvalidLoginAttemptCount);
-                    }
-
-                    await dbContext.Users
-                        .Where(e => e.Id == user.Id)
-                        .ExecuteUpdateAsync(e => e.SetProperty(f => f.InvalidLoginAttemptCount, f => f.InvalidLoginAttemptCount + 1))
-                        .ConfigureAwait(false);
-
-                    _logger.LogInformation(
-                        "Authentication request for {UserName} has been denied (IP: {IP}).",
-                        user.Username,
-                        remoteEndPoint);
-                }
+                return await AuthenticateKnownUserAsync(initialUser.Id, username, password, remoteEndPoint, isUserSession).ConfigureAwait(false);
             }
 
-            return success ? user : null;
+            return await AuthenticateDiscoveredUserAsync(username, password, remoteEndPoint, isUserSession).ConfigureAwait(false);
         }
 
         /// <inheritdoc/>
@@ -666,9 +738,22 @@ namespace Jellyfin.Server.Implementations.Users
                 .StartForgotPasswordProcess(user, enteredUsername, isInNetwork)
                 .ConfigureAwait(false);
 
-            if (user is not null && isInNetwork)
+            bool isBuiltInPasswordResetProvider = ReferenceEquals(passwordResetProvider, _defaultPasswordResetProvider)
+                && passwordResetProvider.GetType() == typeof(DefaultPasswordResetProvider);
+            if (user is not null && isInNetwork && !isBuiltInPasswordResetProvider)
             {
-                await UpdateUserAsync(user).ConfigureAwait(false);
+                try
+                {
+                    await UpdateUserAsync(user).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is DbUpdateConcurrencyException || ex is CredentialMutationException)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Password reset provider {Provider} completed, but its secondary user update was refused for user {UserId}.",
+                        passwordResetProvider.GetType().FullName,
+                        user.Id);
+                }
             }
 
             return result;
@@ -694,6 +779,9 @@ namespace Jellyfin.Server.Implementations.Users
         public async Task InitializeAsync()
         {
             // TODO: Refactor the startup wizard so that it doesn't require a user to already exist.
+            // Startup's default-admin allocation shares the same Users table
+            // InternalId sequence as both request-time creation paths.
+            using var creationLock = await _creationLock.LockAsync(Guid.Empty, true).ConfigureAwait(false);
             var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
             await using (dbContext.ConfigureAwait(false))
             {
@@ -796,12 +884,13 @@ namespace Jellyfin.Server.Implementations.Users
         /// <inheritdoc/>
         public async Task UpdatePolicyAsync(Guid userId, UserPolicy policy)
         {
+            User user;
             using (await _userLock.LockAsync(userId).ConfigureAwait(false))
             {
                 var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
                 await using (dbContext.ConfigureAwait(false))
                 {
-                    var user = UserQuery(dbContext)
+                    user = UserQuery(dbContext)
                         .AsTracking()
                         .FirstOrDefault(u => u.Id.Equals(userId))
                         ?? throw new ArgumentException("No user exists with given Id!");
@@ -864,6 +953,55 @@ namespace Jellyfin.Server.Implementations.Users
                     user.SetPreference(PreferenceKind.EnabledFolders, policy.EnabledFolders);
                     user.SetPreference(PreferenceKind.EnableContentDeletionFromFolders, policy.EnableContentDeletionFromFolders);
 
+                    dbContext.Update(user);
+                    await dbContext.SaveChangesAsync().ConfigureAwait(false);
+                }
+            }
+
+            var eventArgs = new UserUpdatedEventArgs(user);
+            await _eventManager.PublishAsync(eventArgs).ConfigureAwait(false);
+            OnUserUpdated?.Invoke(this, eventArgs);
+        }
+
+        /// <inheritdoc/>
+        public async Task ApplyTargetedPolicyAsync(Guid userId, TargetedPolicyUpdate update, string expectedAuthenticationProviderId)
+        {
+            ArgumentNullException.ThrowIfNull(update);
+            ArgumentNullException.ThrowIfNull(update.Permissions);
+            ArgumentNullException.ThrowIfNull(update.EnabledFolders);
+            ArgumentException.ThrowIfNullOrWhiteSpace(expectedAuthenticationProviderId);
+            foreach (var kind in update.Permissions.Keys)
+            {
+                if (kind is not (PermissionKind.IsAdministrator
+                    or PermissionKind.EnableAllFolders
+                    or PermissionKind.EnableContentDownloading
+                    or PermissionKind.EnableLiveTvAccess
+                    or PermissionKind.EnableLiveTvManagement))
+                {
+                    throw new ArgumentException("Targeted policy contains an unowned permission", nameof(update));
+                }
+            }
+
+            using (await _userLock.LockAsync(userId).ConfigureAwait(false))
+            {
+                var dbContext = await _dbProvider.CreateDbContextAsync().ConfigureAwait(false);
+                await using (dbContext.ConfigureAwait(false))
+                {
+                    var user = UserQuery(dbContext)
+                        .AsTracking()
+                        .FirstOrDefault(u => u.Id.Equals(userId))
+                        ?? throw new ArgumentException("No user exists with given Id!", nameof(userId));
+                    if (!string.Equals(user.AuthenticationProviderId, expectedAuthenticationProviderId, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Authentication provider changed before targeted policy update");
+                    }
+
+                    foreach (var (kind, value) in update.Permissions)
+                    {
+                        user.SetPermission(kind, value);
+                    }
+
+                    user.SetPreference(PreferenceKind.EnabledFolders, update.EnabledFolders.ToArray());
                     dbContext.Update(user);
                     await dbContext.SaveChangesAsync().ConfigureAwait(false);
                 }
@@ -966,32 +1104,6 @@ namespace Jellyfin.Server.Implementations.Users
             return providers;
         }
 
-        private async Task<(IAuthenticationProvider? AuthenticationProvider, string Username, bool Success)> AuthenticateLocalUser(
-                string username,
-                string password,
-                User? user)
-        {
-            bool success = false;
-            IAuthenticationProvider? authenticationProvider = null;
-
-            foreach (var provider in GetAuthenticationProviders(user))
-            {
-                var providerAuthResult =
-                    await AuthenticateWithProvider(provider, username, password, user).ConfigureAwait(false);
-                var updatedUsername = providerAuthResult.Username;
-                success = providerAuthResult.Success;
-
-                if (success)
-                {
-                    authenticationProvider = provider;
-                    username = updatedUsername;
-                    break;
-                }
-            }
-
-            return (authenticationProvider, username, success);
-        }
-
         private async Task<(string Username, bool Success)> AuthenticateWithProvider(
             IAuthenticationProvider provider,
             string username,
@@ -1000,9 +1112,13 @@ namespace Jellyfin.Server.Implementations.Users
         {
             try
             {
-                var authenticationResult = provider is IRequiresResolvedUser requiresResolvedUser
-                    ? await requiresResolvedUser.Authenticate(username, password, resolvedUser).ConfigureAwait(false)
-                    : await provider.Authenticate(username, password).ConfigureAwait(false);
+                ProviderAuthenticationResult authenticationResult;
+                using (EnterAuthenticationProviderCallback())
+                {
+                    authenticationResult = provider is IRequiresResolvedUser requiresResolvedUser
+                        ? await requiresResolvedUser.Authenticate(username, password, resolvedUser).ConfigureAwait(false)
+                        : await provider.Authenticate(username, password).ConfigureAwait(false);
+                }
 
                 if (authenticationResult.Username != username)
                 {
@@ -1023,8 +1139,32 @@ namespace Jellyfin.Server.Implementations.Users
         private async Task UpdateUserInternalAsync(JellyfinDbContext dbContext, User user)
         {
             dbContext.Users.Attach(user);
-            dbContext.Entry(user).State = EntityState.Modified;
+            var userEntry = dbContext.Entry(user);
+            userEntry.State = EntityState.Modified;
+            userEntry.Property(value => value.Password).IsModified = false;
             await dbContext.SaveChangesAsync().ConfigureAwait(false);
+        }
+
+        private static async Task<User> PersistPasswordHashUpgradeAsync(
+            JellyfinDbContext dbContext,
+            PasswordHashUpgrade upgrade)
+        {
+            int updatedRows = await dbContext.Users
+                .Where(user => user.Id.Equals(upgrade.UserId) && user.Password == upgrade.ExpectedPassword)
+                .ExecuteUpdateAsync(properties => properties
+                    .SetProperty(user => user.Password, upgrade.ReplacementPassword)
+                    .SetProperty(user => user.RowVersion, user => user.RowVersion + 1))
+                .ConfigureAwait(false);
+
+            if (updatedRows != 1)
+            {
+                throw new AuthenticationException("The account credentials changed during authentication.");
+            }
+
+            return await UserQuery(dbContext)
+                .FirstOrDefaultAsync(user => user.Id.Equals(upgrade.UserId))
+                .ConfigureAwait(false)
+                ?? throw new AuthenticationException("The account no longer exists.");
         }
 
         /// <inheritdoc/>
@@ -1043,39 +1183,215 @@ namespace Jellyfin.Server.Implementations.Users
             if (disposing)
             {
                 _userLock.Dispose();
+                _authenticationDiscoveryMutex.Dispose();
+                _creationLock.Dispose();
             }
         }
 
         internal sealed class LockHelper : IDisposable
         {
             private readonly AsyncKeyedLocker<Guid> _userLock = new();
+            private readonly AsyncLocal<LockOwnershipFrame?> _ownership = new();
+            private readonly IUserLockWaitObserver? _waitObserver;
+            private readonly Func<Guid, ValueTask<IDisposable>> _acquireLock;
 
             private bool _disposed;
 
+            public LockHelper()
+                : this(null)
+            {
+            }
+
+            internal LockHelper(IUserLockWaitObserver? waitObserver)
+                : this(waitObserver, null)
+            {
+            }
+
+            internal LockHelper(
+                IUserLockWaitObserver? waitObserver,
+                Func<Guid, ValueTask<IDisposable>>? acquireLock)
+            {
+                _waitObserver = waitObserver;
+                _acquireLock = acquireLock ?? (key => _userLock.LockAsync(key, true));
+            }
+
+            private enum LockOwnershipState
+            {
+                Waiting,
+                Held,
+                Released
+            }
+
+            // Kept for source compatibility with the existing internal test surface. Lock
+            // ownership decisions use the keyed frame below, never this counter.
             public static AsyncLocal<int> IsNestedLock { get; set; } = new();
 
             public bool ShouldLock()
             {
-                return IsNestedLock.Value == 0;
+                return GetCurrentFrame() is null;
             }
 
             public ValueTask<IDisposable> LockAsync(Guid key)
             {
                 ThrowIfDisposed();
-                var isNested = LockHelper.IsNestedLock.Value != 0;
-                LockHelper.IsNestedLock.Value = LockHelper.IsNestedLock.Value + 1;
-                if (isNested)
+                if (key.Equals(Guid.Empty))
                 {
-                    return new ValueTask<IDisposable>(new LockHandle { Parent = null });
+                    throw new ArgumentException("A user lock requires a resolved user ID.", nameof(key));
                 }
 
-                return AcquireLockAsync(key);
+                LockOwnershipFrame? previousFrame = GetCurrentFrame();
+                if (previousFrame is not null)
+                {
+                    if (previousFrame.State == LockOwnershipState.Waiting)
+                    {
+                        throw new UserLockOrderException("A user lock cannot be nested while this async flow is waiting for a key.");
+                    }
+
+                    if (!previousFrame.Key.Equals(key))
+                    {
+                        throw new UserLockOrderException("A different user lock cannot be nested inside the current user lock.");
+                    }
+
+                    return ReenterHeldKey(previousFrame);
+                }
+
+                object topToken = new();
+                var frame = new LockOwnershipFrame(key, previousFrame, LockOwnershipState.Waiting, 1, null, topToken);
+                _ownership.Value = frame;
+
+                ValueTask<IDisposable> acquisition;
+                try
+                {
+                    acquisition = _acquireLock(key);
+                }
+                catch
+                {
+                    RestoreFrame(frame, previousFrame);
+                    throw;
+                }
+
+                if (acquisition.IsCompleted)
+                {
+                    try
+                    {
+                        IDisposable releaser = acquisition.GetAwaiter().GetResult();
+                        frame.Releaser = releaser;
+                        frame.State = LockOwnershipState.Held;
+                        return new ValueTask<IDisposable>(new LockHandle(this, frame, topToken, null));
+                    }
+                    catch
+                    {
+                        RestoreFrame(frame, previousFrame);
+                        throw;
+                    }
+                }
+
+                Task<IDisposable> acquisitionTask = acquisition.AsTask();
+                if (_waitObserver is not null)
+                {
+                    try
+                    {
+                        _waitObserver.OnWaitingForKey(key);
+                    }
+                    catch
+                    {
+                        RestoreFrame(frame, previousFrame);
+                        _ = ReleaseAfterObserverFailureAsync(acquisitionTask);
+                        throw;
+                    }
+                }
+
+                return new ValueTask<IDisposable>(CompleteAcquisitionAsync(acquisitionTask, frame, topToken));
             }
 
-            private async ValueTask<IDisposable> AcquireLockAsync(Guid key)
+            private ValueTask<IDisposable> ReenterHeldKey(LockOwnershipFrame frame)
             {
-                var lockHandle = await _userLock.LockAsync(key, true).ConfigureAwait(false);
-                return new LockHandle { Parent = lockHandle };
+                object? previousTop = frame.TopToken;
+                object topToken = new();
+                frame.Depth++;
+                frame.TopToken = topToken;
+                return new ValueTask<IDisposable>(new LockHandle(this, frame, topToken, previousTop));
+            }
+
+            private async Task<IDisposable> CompleteAcquisitionAsync(
+                Task<IDisposable> acquisitionTask,
+                LockOwnershipFrame frame,
+                object topToken)
+            {
+                try
+                {
+                    IDisposable releaser = await acquisitionTask.ConfigureAwait(false);
+                    frame.Releaser = releaser;
+                    frame.State = LockOwnershipState.Held;
+                    return new LockHandle(this, frame, topToken, null);
+                }
+                catch
+                {
+                    RestoreFrame(frame, frame.Parent);
+                    throw;
+                }
+            }
+
+            private static async Task ReleaseAfterObserverFailureAsync(Task<IDisposable> acquisitionTask)
+            {
+                try
+                {
+                    IDisposable releaser = await acquisitionTask.ConfigureAwait(false);
+                    releaser.Dispose();
+                }
+                catch (Exception acquisitionFailure)
+                {
+                    // The observer failure is the caller-visible failure. This cleanup task
+                    // observes acquisition errors so they cannot become unobserved exceptions.
+                    Trace.TraceError("The user-lock acquisition failed after its wait observer threw: {0}", acquisitionFailure);
+                }
+            }
+
+            private LockOwnershipFrame? GetCurrentFrame()
+            {
+                LockOwnershipFrame? current = _ownership.Value;
+                while (current is not null && current.State == LockOwnershipState.Released)
+                {
+                    current = current.Parent;
+                }
+
+                if (!ReferenceEquals(current, _ownership.Value))
+                {
+                    _ownership.Value = current;
+                }
+
+                return current;
+            }
+
+            private void RestoreFrame(LockOwnershipFrame frame, LockOwnershipFrame? previousFrame)
+            {
+                frame.State = LockOwnershipState.Released;
+                if (ReferenceEquals(_ownership.Value, frame))
+                {
+                    _ownership.Value = previousFrame;
+                }
+            }
+
+            private void DisposeHandle(LockOwnershipFrame frame, object topToken, object? previousTop)
+            {
+                if (frame.State != LockOwnershipState.Held
+                    || !ReferenceEquals(_ownership.Value, frame)
+                    || !ReferenceEquals(frame.TopToken, topToken))
+                {
+                    throw new UserLockOrderException("User lock handles must be disposed in key-checked LIFO order.");
+                }
+
+                frame.TopToken = previousTop;
+                frame.Depth--;
+                if (frame.Depth > 0)
+                {
+                    return;
+                }
+
+                frame.State = LockOwnershipState.Released;
+                _ownership.Value = frame.Parent;
+                frame.Releaser?.Dispose();
+                frame.Releaser = null;
             }
 
             public void Dispose()
@@ -1094,20 +1410,95 @@ namespace Jellyfin.Server.Implementations.Users
                 ObjectDisposedException.ThrowIf(_disposed, this);
             }
 
+            private sealed class LockOwnershipFrame
+            {
+                public LockOwnershipFrame(
+                    Guid key,
+                    LockOwnershipFrame? parent,
+                    LockOwnershipState state,
+                    int depth,
+                    IDisposable? releaser,
+                    object topToken)
+                {
+                    Key = key;
+                    Parent = parent;
+                    State = state;
+                    Depth = depth;
+                    Releaser = releaser;
+                    TopToken = topToken;
+                }
+
+                public Guid Key { get; }
+
+                public LockOwnershipFrame? Parent { get; }
+
+                public LockOwnershipState State { get; set; }
+
+                public int Depth { get; set; }
+
+                public IDisposable? Releaser { get; set; }
+
+                public object? TopToken { get; set; }
+            }
+
             private sealed class LockHandle : IDisposable
             {
-                public required IDisposable? Parent { get; init; }
+                private readonly LockHelper _owner;
+                private readonly LockOwnershipFrame _frame;
+                private readonly object _topToken;
+                private readonly object? _previousTop;
+                private int _disposed;
+
+                public LockHandle(LockHelper owner, LockOwnershipFrame frame, object topToken, object? previousTop)
+                {
+                    _owner = owner;
+                    _frame = frame;
+                    _topToken = topToken;
+                    _previousTop = previousTop;
+                }
 
                 public void Dispose()
                 {
-                    Parent?.Dispose();
-                    LockHelper.IsNestedLock.Value = LockHelper.IsNestedLock.Value - 1;
-
-                    if (LockHelper.IsNestedLock.Value < 0)
+                    if (Interlocked.CompareExchange(ref _disposed, 1, 0) != 0)
                     {
-                        throw new InvalidOperationException("Mismatched locking detected. Threads internal NestedLock is less then 0 which should not be possible.");
+                        return;
+                    }
+
+                    try
+                    {
+                        _owner.DisposeHandle(_frame, _topToken, _previousTop);
+                    }
+                    catch
+                    {
+                        Volatile.Write(ref _disposed, 0);
+                        throw;
                     }
                 }
+            }
+        }
+
+        internal sealed class UserLockOrderException : InvalidOperationException
+        {
+            public UserLockOrderException(string message)
+                : base(message)
+            {
+            }
+        }
+
+        private sealed class PasswordHashUpgrade
+        {
+            public required Guid UserId { get; init; }
+
+            public required string ExpectedPassword { get; init; }
+
+            public required string ReplacementPassword { get; init; }
+        }
+
+        internal sealed class CredentialMutationException : InvalidOperationException
+        {
+            public CredentialMutationException(string message)
+                : base(message)
+            {
             }
         }
     }

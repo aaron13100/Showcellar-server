@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-01, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-13.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -6,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using ATL;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Controller.Chapters;
 using MediaBrowser.Controller.Entities;
@@ -89,6 +91,27 @@ namespace MediaBrowser.Providers.MediaInfo
             CancellationToken cancellationToken)
             where T : Audio
         {
+            try
+            {
+                return await ProbeCore(item, options, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                ProbeProvider.MarkProbeFailed(item, _logger, ex);
+                throw;
+            }
+        }
+
+        private async Task<ItemUpdateType> ProbeCore<T>(
+            T item,
+            MetadataRefreshOptions options,
+            CancellationToken cancellationToken)
+            where T : Audio
+        {
             var path = item.Path;
             var protocol = item.PathProtocol ?? MediaProtocol.File;
 
@@ -118,6 +141,8 @@ namespace MediaBrowser.Providers.MediaInfo
                 await FetchAsync(item, result, options, cancellationToken).ConfigureAwait(false);
             }
 
+            // Streams are saved (or a remote shortcut is deliberately not probed): the item may be listed.
+            item.IngestState = IngestState.Complete;
             return ItemUpdateType.MetadataImport;
         }
 
@@ -156,7 +181,7 @@ namespace MediaBrowser.Providers.MediaInfo
 
             audio.HasLyrics = mediaStreams.Any(s => s.Type == MediaStreamType.Lyric);
 
-            _mediaStreamRepository.SaveMediaStreams(audio.Id, mediaStreams, cancellationToken);
+            _mediaStreamRepository.SaveMediaStreams(audio, mediaStreams, cancellationToken);
 
             if (audio is AudioBook && mediaInfo.Chapters is { Length: > 0 })
             {

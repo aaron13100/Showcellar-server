@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-10.
 #pragma warning disable CS1591
 
 using System;
@@ -9,6 +10,8 @@ namespace MediaBrowser.Model.Configuration
     public class LibraryOptions
     {
         private static readonly string[] _defaultTagDelimiters = ["/", "|", ";", "\\"];
+
+        private string[]? _subtitleDownloadLanguages;
 
         public LibraryOptions()
         {
@@ -105,7 +108,16 @@ namespace MediaBrowser.Model.Configuration
 
         public bool SkipSubtitlesIfAudioTrackMatches { get; set; }
 
-        public string[]? SubtitleDownloadLanguages { get; set; }
+        /// <summary>
+        /// Gets or sets the languages to download subtitles for, each stored once in its first position.
+        /// The language picker lists two Spanish entries (Castilian and Latin) that share the code "spa",
+        /// so a saved list could name a language twice and every search for it then ran twice.
+        /// </summary>
+        public string[]? SubtitleDownloadLanguages
+        {
+            get => _subtitleDownloadLanguages;
+            set => _subtitleDownloadLanguages = value?.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
 
         public bool RequirePerfectSubtitleMatch { get; set; }
 

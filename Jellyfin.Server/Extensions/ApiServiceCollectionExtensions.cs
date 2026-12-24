@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-08, 2026-09-09, 2026-10-04, 2026-10-08, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -12,6 +13,7 @@ using Jellyfin.Api.Auth.AnonymousLanAccessPolicy;
 using Jellyfin.Api.Auth.DefaultAuthorizationPolicy;
 using Jellyfin.Api.Auth.FirstTimeSetupPolicy;
 using Jellyfin.Api.Auth.LocalAccessOrRequiresElevationPolicy;
+using Jellyfin.Api.Auth.PlaybackPreparationWorkerPolicy;
 using Jellyfin.Api.Auth.SyncPlayAccessPolicy;
 using Jellyfin.Api.Auth.UserPermissionPolicy;
 using Jellyfin.Api.Constants;
@@ -59,6 +61,7 @@ namespace Jellyfin.Server.Extensions
             serviceCollection.AddSingleton<IAuthorizationHandler, AnonymousLanAccessHandler>();
             serviceCollection.AddSingleton<IAuthorizationHandler, SyncPlayAccessHandler>();
             serviceCollection.AddSingleton<IAuthorizationHandler, LocalAccessOrRequiresElevationHandler>();
+            serviceCollection.AddSingleton<IAuthorizationHandler, PlaybackPreparationWorkerHandler>();
 
             return serviceCollection.AddAuthorizationCore(options =>
             {
@@ -77,6 +80,10 @@ namespace Jellyfin.Server.Extensions
                 options.AddPolicy(Policies.LiveTvAccess, new UserPermissionRequirement(PermissionKind.EnableLiveTvAccess));
                 options.AddPolicy(Policies.LiveTvManagement, new UserPermissionRequirement(PermissionKind.EnableLiveTvManagement));
                 options.AddPolicy(Policies.LocalAccessOrRequiresElevation, new LocalAccessOrRequiresElevationRequirement());
+                options.AddPolicy(
+                    Policies.PlaybackPreparationWorker,
+                    policy => policy.AddAuthenticationSchemes(AuthenticationSchemes.CustomAuthentication)
+                        .AddRequirements(new PlaybackPreparationWorkerRequirement()));
                 options.AddPolicy(Policies.SyncPlayHasAccess, new SyncPlayAccessRequirement(SyncPlayAccessRequirementType.HasAccess));
                 options.AddPolicy(Policies.SyncPlayCreateGroup, new SyncPlayAccessRequirement(SyncPlayAccessRequirementType.CreateGroup));
                 options.AddPolicy(Policies.SyncPlayJoinGroup, new SyncPlayAccessRequirement(SyncPlayAccessRequirementType.JoinGroup));
@@ -160,6 +167,12 @@ namespace Jellyfin.Server.Extensions
                 mvcBuilder.AddApplicationPart(pluginAssembly);
             }
 
+            // SlopTank: the external-login seam controller surface. Added
+            // explicitly like the StartupController part above so the seam's
+            // provider-neutral endpoints exist whenever the seam services are
+            // registered, independent of any plugin.
+            mvcBuilder.AddApplicationPart(typeof(SlopTank.ExternalAuth.ExternalAuthController).Assembly);
+
             return mvcBuilder.AddControllersAsServices();
         }
 
@@ -199,7 +212,7 @@ namespace Jellyfin.Server.Extensions
                 var version = typeof(ApplicationHost).Assembly.GetName().Version?.ToString(3) ?? "0.0.1";
                 c.SwaggerDoc("api-docs", new OpenApiInfo
                 {
-                    Title = "Jellyfin API",
+                    Title = "Showcellar API",
                     Version = version,
                     Extensions = new Dictionary<string, IOpenApiExtension>
                     {

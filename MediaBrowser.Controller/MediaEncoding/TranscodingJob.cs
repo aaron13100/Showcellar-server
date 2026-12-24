@@ -1,4 +1,6 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-10, 2026-10-14, 2026-10-31, 2026-11-15, 2026-11-22, 2026-12-23.
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Threading;
 using MediaBrowser.Model.Dto;
@@ -14,8 +16,11 @@ public sealed class TranscodingJob : IDisposable
     private readonly ILogger<TranscodingJob> _logger;
     private readonly Lock _processLock = new();
     private readonly Lock _timerLock = new();
+    private readonly ConcurrentDictionary<int, long> _segmentEndPositionTicks = new();
 
     private Timer? _killTimer;
+
+    private int _activeSegmentWaiters;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TranscodingJob"/> class.
@@ -35,6 +40,16 @@ public sealed class TranscodingJob : IDisposable
     /// Gets or sets the live stream identifier.
     /// </summary>
     public string? LiveStreamId { get; set; }
+
+    /// <summary>
+    /// Gets the route item that authorized creation of this job.
+    /// </summary>
+    public Guid AuthorizationItemId { get; init; }
+
+    /// <summary>
+    /// Gets the permitted source selected before any live provider is opened.
+    /// </summary>
+    public string? AuthorizationMediaSourceId { get; init; }
 
     /// <summary>
     /// Gets or sets a value indicating whether is live output.
@@ -142,6 +157,16 @@ public sealed class TranscodingJob : IDisposable
     public TranscodingSegmentCleaner? TranscodingSegmentCleaner { get; set; }
 
     /// <summary>
+    /// Gets a value indicating whether at least one HTTP segment request is currently
+    /// blocked waiting for this job's transcoder to produce more output.
+    /// While this is true the transcoding process must not be paused: the waiting
+    /// request can only complete once the transcoder advances, and pausing it would
+    /// deadlock the request (and with it the download-position feedback that lifts
+    /// the throttle).
+    /// </summary>
+    public bool HasActiveSegmentWaiters => Volatile.Read(ref _activeSegmentWaiters) > 0;
+
+    /// <summary>
     /// Gets or sets last ping date.
     /// </summary>
     public DateTime LastPingDate { get; set; }
@@ -150,6 +175,51 @@ public sealed class TranscodingJob : IDisposable
     /// Gets or sets ping timeout.
     /// </summary>
     public int PingTimeout { get; set; }
+
+    /// <summary>
+    /// Records the end position of a served segment.
+    /// </summary>
+    /// <param name="segmentIndex">The segment index.</param>
+    /// <param name="segmentEndPositionTicks">The segment end position ticks.</param>
+    public void ReportSegmentDownloaded(int segmentIndex, long segmentEndPositionTicks)
+    {
+        if (segmentIndex < 0)
+        {
+            return;
+        }
+
+        _segmentEndPositionTicks[segmentIndex] = segmentEndPositionTicks;
+    }
+
+    /// <summary>
+    /// Gets the highest index among served segments whose end position is at or before the given position.
+    /// </summary>
+    /// <param name="positionTicks">The position ticks.</param>
+    /// <returns>The segment index, or <c>null</c> if there is none.</returns>
+    public int? GetHighestServedSegmentIndexEndingAtOrBefore(long positionTicks)
+    {
+        int? result = null;
+        foreach (var (index, endPositionTicks) in _segmentEndPositionTicks)
+        {
+            if (endPositionTicks <= positionTicks && (result is null || index > result))
+            {
+                result = index;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Registers a segment request that is about to block waiting on transcoder output.
+    /// Always pair with <see cref="EndSegmentWait"/> in a finally block.
+    /// </summary>
+    public void BeginSegmentWait() => Interlocked.Increment(ref _activeSegmentWaiters);
+
+    /// <summary>
+    /// Unregisters a segment request previously registered with <see cref="BeginSegmentWait"/>.
+    /// </summary>
+    public void EndSegmentWait() => Interlocked.Decrement(ref _activeSegmentWaiters);
 
     /// <summary>
     /// Stop kill timer.

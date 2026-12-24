@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
 using System;
 using System.IO;
 using System.Net.Http;
@@ -7,8 +8,10 @@ using System.Threading.Tasks;
 using Jellyfin.Api.Extensions;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
+using MediaBrowser.Model.IO;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Microsoft.Net.Http.Headers;
 
 namespace Jellyfin.Api.Helpers;
@@ -107,6 +110,52 @@ public static class FileStreamResponseHelpers
         string contentType)
     {
         return new PhysicalFileResult(path, contentType) { EnableRangeProcessing = true };
+    }
+
+    /// <summary>
+    /// Returns a static video file with its embedded subtitle tracks hidden from the player, for a client that
+    /// fetches subtitles separately. Any other file is returned as it is.
+    /// </summary>
+    /// <param name="path">The path to the file.</param>
+    /// <param name="contentType">The content type of the file.</param>
+    /// <param name="logger">Records a file whose track list cannot be read.</param>
+    /// <returns>An <see cref="ActionResult"/> the file.</returns>
+    public static ActionResult GetStaticFileResultWithoutSubtitleTracks(
+        string path,
+        string contentType,
+        ILogger logger)
+    {
+        var file = AsyncFile.OpenRead(path);
+        var handedOff = false;
+        try
+        {
+            var typeOffsets = HiddenSubtitleTrackStream.FindSubtitleTrackTypeOffsets(file);
+            if (typeOffsets.Count == 0)
+            {
+                return GetStaticFileResult(path, contentType);
+            }
+
+            file.Position = 0;
+            var result = new FileStreamResult(new HiddenSubtitleTrackStream(file, typeOffsets), contentType)
+            {
+                EnableRangeProcessing = true,
+                LastModified = File.GetLastWriteTimeUtc(path)
+            };
+            handedOff = true;
+            return result;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+        {
+            logger.LogWarning(ex, "Cannot read the track list of {Path}; serving it unchanged", path);
+            return GetStaticFileResult(path, contentType);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                file.Dispose();
+            }
+        }
     }
 
     /// <summary>

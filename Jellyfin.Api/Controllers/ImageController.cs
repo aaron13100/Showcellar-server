@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-19, 2026-10-12, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-11-29, 2026-12-12.
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -100,11 +101,12 @@ public class ImageController : BaseJellyfinApiController
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<ActionResult> PostUserImage(
         [FromQuery] Guid? userId)
     {
         var requestUserId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -125,20 +127,24 @@ public class ImageController : BaseJellyfinApiController
         {
             // Handle image/png; charset=utf-8
             var mimeType = Request.ContentType?.Split(';').FirstOrDefault();
-            var userDataPath = Path.Combine(_serverConfigurationManager.ApplicationPaths.UserConfigurationDirectoryPath, user.Username);
-            if (user.ProfileImage is not null)
+            var userDataPath = Path.Combine(_serverConfigurationManager.ApplicationPaths.UserConfigurationDirectoryPath, user.Id.ToString("N"));
+            var coordinator = new UserImageUploadCoordinator(_userManager, _providerManager, _fileSystem, _logger);
+            var outcome = await coordinator.UploadAsync(
+                requestUserId,
+                userDataPath,
+                extension,
+                mimeType,
+                stream,
+                freshUser => RequestHelpers.AssertCanUpdateUser(HttpContext.User, freshUser, true)).ConfigureAwait(false);
+
+            return outcome switch
             {
-                await _userManager.ClearProfileImageAsync(user).ConfigureAwait(false);
-            }
-
-            user.ProfileImage = new Database.Implementations.Entities.ImageInfo(Path.Combine(userDataPath, "profile" + extension));
-
-            await _providerManager
-                .SaveImage(stream, mimeType, user.ProfileImage.Path)
-                .ConfigureAwait(false);
-            await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
-
-            return NoContent();
+                UserImageUploadOutcome.Published => NoContent(),
+                UserImageUploadOutcome.UserNotFound => NotFound(),
+                UserImageUploadOutcome.Forbidden => StatusCode(StatusCodes.Status403Forbidden, "User is not allowed to update the image."),
+                UserImageUploadOutcome.Contended => Conflict(),
+                _ => throw new InvalidOperationException($"Unknown profile image upload outcome: {outcome}.")
+            };
         }
     }
 
@@ -204,7 +210,7 @@ public class ImageController : BaseJellyfinApiController
         [FromQuery] Guid? userId)
     {
         var requestUserId = RequestHelpers.GetUserId(User, userId);
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user is null)
         {
             return NotFound();
@@ -1483,7 +1489,7 @@ public class ImageController : BaseJellyfinApiController
             return BadRequest("UserId is required if unauthenticated");
         }
 
-        var user = _userManager.GetUserById(requestUserId);
+        var user = _userManager.GetUserOrDefault(requestUserId);
         if (user?.ProfileImage is null)
         {
             return NotFound();
@@ -1997,18 +2003,13 @@ public class ImageController : BaseJellyfinApiController
         IDictionary<string, string> headers,
         string? tag)
     {
-        var (imagePath, imageContentType, dateImageModified) = await _imageProcessor.ProcessImage(imageProcessingOptions).ConfigureAwait(false);
-
         var disableCaching = Request.Headers[HeaderNames.CacheControl].Contains("no-cache");
-        var hasTag = !string.IsNullOrEmpty(tag);
 
         foreach (var (key, value) in headers)
         {
             Response.Headers.Append(key, value);
         }
 
-        Response.ContentType = imageContentType ?? MediaTypeNames.Text.Plain;
-        Response.Headers.Append(HeaderNames.Age, Convert.ToInt64((DateTime.UtcNow - dateImageModified).TotalSeconds).ToString(CultureInfo.InvariantCulture));
         Response.Headers.Append(HeaderNames.Vary, HeaderNames.Accept);
 
         Response.Headers.ContentDisposition = "attachment";
@@ -2030,23 +2031,30 @@ public class ImageController : BaseJellyfinApiController
                 Response.Headers.Append(HeaderNames.CacheControl, "public");
             }
 
-            Response.Headers.Append(HeaderNames.LastModified, dateImageModified.ToUniversalTime().ToString("ddd, dd MMM yyyy HH:mm:ss \"GMT\"", CultureInfo.InvariantCulture));
-
-            // Add ETag header for stronger cache validation when tag is provided
-            if (hasTag)
+            // The tag determines the ETag before the resized image exists.
+            if (!string.IsNullOrEmpty(tag))
             {
-                Response.Headers.Append(HeaderNames.ETag, $"\"{tag}\"");
+                var etag = $"\"{tag}\"";
+                Response.Headers.Append(HeaderNames.ETag, etag);
 
                 // Check If-None-Match header for ETag-based validation (preferred over If-Modified-Since)
                 var ifNoneMatch = Request.Headers[HeaderNames.IfNoneMatch].ToString();
-                if (!string.IsNullOrEmpty(ifNoneMatch)
-                    && (string.Equals(ifNoneMatch, $"\"{tag}\"", StringComparison.Ordinal)
-                        || string.Equals(ifNoneMatch, tag, StringComparison.Ordinal)))
+                if (string.Equals(ifNoneMatch, etag, StringComparison.Ordinal)
+                    || string.Equals(ifNoneMatch, tag, StringComparison.Ordinal))
                 {
-                    Response.StatusCode = StatusCodes.Status304NotModified;
-                    return new ContentResult();
+                    return StatusCode(StatusCodes.Status304NotModified);
                 }
             }
+        }
+
+        var (imagePath, imageContentType, dateImageModified, bytes) = await _imageProcessor.GetImageForDelivery(imageProcessingOptions).ConfigureAwait(false);
+        var contentType = imageContentType ?? MediaTypeNames.Text.Plain;
+        Response.ContentType = contentType;
+        Response.Headers.Append(HeaderNames.Age, Convert.ToInt64((DateTime.UtcNow - dateImageModified).TotalSeconds).ToString(CultureInfo.InvariantCulture));
+
+        if (!disableCaching)
+        {
+            Response.Headers.Append(HeaderNames.LastModified, dateImageModified.ToUniversalTime().ToString("ddd, dd MMM yyyy HH:mm:ss \"GMT\"", CultureInfo.InvariantCulture));
 
             // Check If-Modified-Since header for time-based validation
             if (DateTime.TryParse(Request.Headers[HeaderNames.IfModifiedSince], CultureInfo.InvariantCulture, out var ifModifiedSinceHeader))
@@ -2060,7 +2068,7 @@ public class ImageController : BaseJellyfinApiController
             }
         }
 
-        return PhysicalFile(imagePath, imageContentType ?? MediaTypeNames.Text.Plain);
+        return bytes is null ? PhysicalFile(imagePath, contentType) : File(bytes, contentType);
     }
 
     internal static bool TryGetImageExtensionFromContentType(string? contentType, [NotNullWhen(true)] out string? extension)

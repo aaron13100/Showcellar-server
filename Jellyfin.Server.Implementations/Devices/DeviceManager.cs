@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-06.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -170,11 +171,12 @@ namespace Jellyfin.Server.Implementations.Devices
         public QueryResult<DeviceInfo> GetDeviceInfos(DeviceQuery query)
         {
             var devices = GetDevices(query);
+            var users = GetDeviceUsers(devices.Items);
 
             return new QueryResult<DeviceInfo>(
                 devices.StartIndex,
                 devices.TotalRecordCount,
-                devices.Items.Select(device => ToDeviceInfo(device)).ToList());
+                devices.Items.Select(device => ToDeviceInfo(device, users[device.UserId])).ToList());
         }
 
         /// <inheritdoc />
@@ -195,10 +197,13 @@ namespace Jellyfin.Server.Implementations.Devices
                 devices = devices.Where(i => CanAccessDevice(user, i.DeviceId));
             }
 
-            var array = devices.Select(device =>
+            var visibleDevices = devices.ToList();
+            var users = GetDeviceUsers(visibleDevices);
+
+            var array = visibleDevices.Select(device =>
                 {
                     _deviceOptions.TryGetValue(device.DeviceId, out var option);
-                    return ToDeviceInfo(device, option);
+                    return ToDeviceInfo(device, users[device.UserId], option);
                 })
                 .Select(ToDeviceInfoDto)
                 .ToArray();
@@ -248,10 +253,46 @@ namespace Jellyfin.Server.Implementations.Devices
                    || !GetCapabilities(deviceId).SupportsPersistentIdentifier;
         }
 
+        /// <summary>
+        /// Loads the user a device last signed in as.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="IUserManager.GetUserById"/> is a database query with four joins, not a cache lookup,
+        /// so a listing must ask once per distinct user (see <see cref="GetDeviceUsers"/>) and never once per device.
+        /// </remarks>
+        /// <param name="userId">The id recorded on the device.</param>
+        /// <returns>The user.</returns>
+        /// <exception cref="ResourceNotFoundException">The device names a user that no longer exists.</exception>
+        private User GetDeviceUser(Guid userId)
+        {
+            return _userManager.GetUserById(userId) ?? throw new ResourceNotFoundException("User with UserId " + userId + " not found");
+        }
+
+        /// <summary>
+        /// Loads each distinct user the given devices name, once, keyed by user id.
+        /// </summary>
+        /// <param name="devices">The devices about to be listed.</param>
+        /// <returns>The users, by id.</returns>
+        /// <exception cref="ResourceNotFoundException">A device names a user that no longer exists.</exception>
+        private Dictionary<Guid, User> GetDeviceUsers(IEnumerable<Device> devices)
+        {
+            var users = new Dictionary<Guid, User>();
+            foreach (var userId in devices.Select(device => device.UserId).Distinct())
+            {
+                users[userId] = GetDeviceUser(userId);
+            }
+
+            return users;
+        }
+
         private DeviceInfo ToDeviceInfo(Device authInfo, DeviceOptions? options = null)
         {
+            return ToDeviceInfo(authInfo, GetDeviceUser(authInfo.UserId), options);
+        }
+
+        private DeviceInfo ToDeviceInfo(Device authInfo, User user, DeviceOptions? options = null)
+        {
             var caps = GetCapabilities(authInfo.DeviceId);
-            var user = _userManager.GetUserById(authInfo.UserId) ?? throw new ResourceNotFoundException("User with UserId " + authInfo.UserId + " not found");
 
             return new()
             {

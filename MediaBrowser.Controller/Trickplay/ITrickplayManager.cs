@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-28, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -13,6 +14,13 @@ namespace MediaBrowser.Controller.Trickplay;
 /// </summary>
 public interface ITrickplayManager
 {
+    /// <summary>
+    /// Queues missing trickplay images for an actively playing video.
+    /// </summary>
+    /// <param name="video">The actively playing video.</param>
+    /// <param name="libraryOptions">The video's library options.</param>
+    void QueueTrickplayGenerationForPlayback(Video video, LibraryOptions libraryOptions);
+
     /// <summary>
     /// Generates new trickplay images and metadata.
     /// </summary>

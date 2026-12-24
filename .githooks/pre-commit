@@ -1,0 +1,17 @@
+#!/bin/sh
+# SlopTank modification notice: added or changed by SlopTank on 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
+# allow-silent-exit: git prints its own error and the checker lookup below reports its own failure
+set -eu
+
+repository_root=$(git rev-parse --show-toplevel)
+common_git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+media_root=${SLOPTANK_MEDIA_ROOT:-$(CDPATH= cd -- "$common_git_dir/../.." && pwd -P)}
+checker="$media_root/tools/check-gpl-modified-file-notices.py"
+
+if [ ! -f "$checker" ]; then
+    printf '%s\n' "SlopTank notice hook: checker not found at $checker" >&2
+    printf '%s\n' "Set SLOPTANK_MEDIA_ROOT to the mediaserver checkout." >&2
+    exit 1
+fi
+
+exec python3 "$checker" check --repository server --staged --repo-path "$repository_root"

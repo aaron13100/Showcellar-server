@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -82,9 +83,15 @@ namespace MediaBrowser.Controller.Entities.TV
             {
                 var userdatakeys = GetUserDataKeys();
 
-                if (userdatakeys.Count > 1)
+                // The first user data key is a stable cross-folder identity.
+                // When none exists, fall back to the (normalized) series name.
+                var groupingKey = userdatakeys.Count > 1
+                    ? userdatakeys[0]
+                    : GetNameBasedGroupingKey();
+
+                if (!string.IsNullOrEmpty(groupingKey))
                 {
-                    return AddLibrariesToPresentationUniqueKey(userdatakeys[0]);
+                    return AddLibrariesToPresentationUniqueKey(groupingKey);
                 }
             }
 
@@ -101,6 +108,7 @@ namespace MediaBrowser.Controller.Entities.TV
 
             var folders = LibraryManager.GetCollectionFolders(this)
                 .Select(i => i.Id.ToString("N", CultureInfo.InvariantCulture))
+                .Order(StringComparer.Ordinal)
                 .ToArray();
 
             if (folders.Length == 0)
@@ -109,6 +117,14 @@ namespace MediaBrowser.Controller.Entities.TV
             }
 
             return key + "-" + string.Join('-', folders);
+        }
+
+        private string GetNameBasedGroupingKey()
+        {
+            // Prefix with the type so a series can never collide with a same-named item of another kind.
+            return string.IsNullOrEmpty(Name)
+                ? null
+                : "series-" + Name.ToLowerInvariant();
         }
 
         private static string GetUniqueSeriesKey(BaseItem series)

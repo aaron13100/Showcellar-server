@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-11.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -568,10 +569,16 @@ namespace MediaBrowser.Model.Dlna
                 }
             }
 
-            // If multiple streams have an equal score, try to pick the most efficient one
-            if (topStreams.Count > 1)
+            // If multiple streams have an equal score, try to pick the most efficient one.
+            // An equal score does not make two tracks interchangeable (without a language
+            // preference every full sidecar scores alike), so only a track in the same
+            // language as the server's choice may stand in for it, and that choice goes first.
+            var chosen = topStreams.Find(s => s.Index == item.DefaultSubtitleStreamIndex);
+            if (chosen is not null)
             {
-                foreach (var stream in topStreams)
+                foreach (var stream in topStreams
+                    .Where(s => string.Equals(s.Language, chosen.Language, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(s => s == chosen))
                 {
                     foreach (var profile in subtitleProfiles)
                     {

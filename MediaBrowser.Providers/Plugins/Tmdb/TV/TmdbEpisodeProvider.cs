@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-08, 2026-12-10, 2026-12-12.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -106,7 +107,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
             }
 
             TvEpisode? episodeResult = null;
-            if (info.IndexNumberEnd.HasValue)
+            if (info.IndexNumberEnd.HasValue && info.IndexNumberEnd.Value != episodeNumber.Value)
             {
                 var startindex = episodeNumber;
                 var endindex = info.IndexNumberEnd;
@@ -188,6 +189,11 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.TV
                 Overview = episodeResult.Overview,
                 CommunityRating = Convert.ToSingle(episodeResult.VoteAverage)
             };
+
+            if (episodeResult.Id is > 0)
+            {
+                item.SetProviderId(MetadataProvider.Tmdb, episodeResult.Id.Value.ToString(CultureInfo.InvariantCulture));
+            }
 
             var externalIds = episodeResult.ExternalIds;
             item.TrySetProviderId(MetadataProvider.Tvdb, externalIds?.TvdbId);

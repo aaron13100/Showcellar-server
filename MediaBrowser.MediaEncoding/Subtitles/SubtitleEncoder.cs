@@ -1,9 +1,9 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-08-29, 2026-09-08, 2026-09-09, 2026-09-28, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-13, 2026-12-14, 2026-12-17, 2026-12-23.
 #pragma warning disable CS1591
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -21,13 +21,12 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.MediaEncoding.Encoder;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.IO;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.Extensions.Logging;
-using Nikse.SubtitleEdit.Core.Common;
-using Nikse.SubtitleEdit.Core.SubtitleFormats;
 using UtfUnknown;
 using SubtitleFormat = MediaBrowser.Model.MediaInfo.SubtitleFormat;
 
@@ -81,38 +80,38 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             long endTimeTicks,
             bool preserveOriginalTimestamps)
         {
-            var subtitle = Subtitle.Parse(stream, Path.GetExtension(inputInfo.Path));
+            var subtitle = _subtitleParser.Parse(stream, Path.GetExtension(inputInfo.Path));
 
             FilterEvents(subtitle, startTimeTicks, endTimeTicks, preserveOriginalTimestamps);
 
-            var formatter = GetWriter(outputFormat);
-
-            var text = formatter.ToText(subtitle, "untitled");
+            var text = SubtitleTextWriter.ToText(subtitle, outputFormat);
             var bytes = Encoding.UTF8.GetBytes(text);
 
             return new MemoryStream(bytes, 0, bytes.Length, false, true);
         }
 
-        internal void FilterEvents(Subtitle track, long startPositionTicks, long endTimeTicks, bool preserveTimestamps)
+        internal void FilterEvents(SubtitleTrackInfo track, long startPositionTicks, long endTimeTicks, bool preserveTimestamps)
         {
             // Drop subs that have fully elapsed before the requested start position
-            track.Paragraphs
-                .RemoveAll(i => (i.StartTime.TimeSpan.Ticks - startPositionTicks) < 0 && (i.EndTime.TimeSpan.Ticks - startPositionTicks) < 0);
+            var events = track.TrackEvents
+                .Where(i => (i.StartPositionTicks - startPositionTicks) >= 0 || (i.EndPositionTicks - startPositionTicks) >= 0)
+                .ToList();
 
             if (endTimeTicks > 0)
             {
-                track.Paragraphs
-                    .RemoveAll(i => i.StartTime.TimeSpan.Ticks > endTimeTicks);
+                events.RemoveAll(i => i.StartPositionTicks > endTimeTicks);
             }
 
             if (!preserveTimestamps)
             {
-                foreach (var trackEvent in track.Paragraphs)
+                foreach (var trackEvent in events)
                 {
-                    trackEvent.StartTime = new TimeCode(TimeSpan.FromTicks(Math.Max(0, trackEvent.StartTime.TimeSpan.Ticks - startPositionTicks)));
-                    trackEvent.EndTime = new TimeCode(TimeSpan.FromTicks(Math.Max(0, trackEvent.EndTime.TimeSpan.Ticks - startPositionTicks)));
+                    trackEvent.StartPositionTicks = Math.Max(0, trackEvent.StartPositionTicks - startPositionTicks);
+                    trackEvent.EndPositionTicks = Math.Max(0, trackEvent.EndPositionTicks - startPositionTicks);
                 }
             }
+
+            track.TrackEvents = events;
         }
 
         async Task<Stream> ISubtitleEncoder.GetSubtitles(BaseItem item, string mediaSourceId, int subtitleStreamIndex, string outputFormat, long startTimeTicks, long endTimeTicks, bool preserveOriginalTimestamps, CancellationToken cancellationToken)
@@ -169,22 +168,25 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             {
                 var result = await DetectCharset(fileInfo.Path, cancellationToken).ConfigureAwait(false);
                 var detected = result.Detected;
+                var stream = await _httpClientFactory.CreateClient(NamedClient.Default)
+                    .GetStreamAsync(new Uri(fileInfo.Path), cancellationToken)
+                    .ConfigureAwait(false);
 
-                if (detected is not null)
+                // Without an encoding that .NET supports (e.g. ISO-8859-16) the text cannot be converted, return the stream as it is.
+                if (detected?.Encoding is null)
                 {
-                    _logger.LogDebug("charset {CharSet} detected for {Path}", detected.EncodingName, fileInfo.Path);
+                    _logger.LogWarning("Encoding {Encoding} is not supported by .NET for {Path}, returning stream as-is", detected?.EncodingName, fileInfo.Path);
+                    return stream;
+                }
 
-                    using var stream = await _httpClientFactory.CreateClient(NamedClient.Default)
-                        .GetStreamAsync(new Uri(fileInfo.Path), cancellationToken)
-                        .ConfigureAwait(false);
+                _logger.LogDebug("charset {CharSet} detected for {Path}", detected.EncodingName, fileInfo.Path);
 
-                    await using (stream.ConfigureAwait(false))
-                    {
-                        using var reader = new StreamReader(stream, detected.Encoding);
-                        var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+                await using (stream.ConfigureAwait(false))
+                {
+                    using var reader = new StreamReader(stream, detected.Encoding);
+                    var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
 
-                        return new MemoryStream(Encoding.UTF8.GetBytes(text));
-                    }
+                    return new MemoryStream(Encoding.UTF8.GetBytes(text));
                 }
             }
 
@@ -198,11 +200,11 @@ namespace MediaBrowser.MediaEncoding.Subtitles
         {
             if (!subtitleStream.IsExternal || subtitleStream.Path.EndsWith(".mks", StringComparison.OrdinalIgnoreCase))
             {
-                await ExtractAllExtractableSubtitles(mediaSource, cancellationToken).ConfigureAwait(false);
+                await ExtractExtractableSubtitles(mediaSource, [subtitleStream], cancellationToken).ConfigureAwait(false);
 
                 var outputFileExtension = GetExtractableSubtitleFileExtension(subtitleStream);
                 var outputFormat = GetExtractableSubtitleFormat(subtitleStream);
-                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, "." + outputFileExtension)
+                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream, "." + outputFileExtension)
                     ?? throw new ResourceNotFoundException($"MediaSource {mediaSource.Id} has no subtitle cache (non-GUID Id, e.g. Live TV stream).");
 
                 return new SubtitleInfo()
@@ -233,7 +235,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             if (!_subtitleParser.SupportsFileExtension(currentFormat))
             {
                 // Convert
-                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, ".srt")
+                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream, ".srt")
                     ?? throw new ResourceNotFoundException($"MediaSource {mediaSource.Id} has no subtitle cache (non-GUID Id, e.g. Live TV stream).");
 
                 await ConvertTextSubtitleToSrt(subtitleStream, mediaSource, outputPath, cancellationToken).ConfigureAwait(false);
@@ -257,62 +259,6 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             };
         }
 
-        private bool TryGetWriter(string format, [NotNullWhen(true)] out Nikse.SubtitleEdit.Core.SubtitleFormats.SubtitleFormat? value)
-        {
-            ArgumentException.ThrowIfNullOrEmpty(format);
-
-            if (string.Equals(format, SubtitleFormat.ASS, StringComparison.OrdinalIgnoreCase))
-            {
-                value = new AdvancedSubStationAlpha();
-                return true;
-            }
-
-            if (string.Equals(format, "json", StringComparison.OrdinalIgnoreCase))
-            {
-                value = new JsonWriter();
-                return true;
-            }
-
-            if (string.Equals(format, SubtitleFormat.SRT, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(format, SubtitleFormat.SUBRIP, StringComparison.OrdinalIgnoreCase))
-            {
-                value = new SubRip();
-                return true;
-            }
-
-            if (string.Equals(format, SubtitleFormat.SSA, StringComparison.OrdinalIgnoreCase))
-            {
-                value = new SubStationAlpha();
-                return true;
-            }
-
-            if (string.Equals(format, SubtitleFormat.VTT, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(format, SubtitleFormat.WEBVTT, StringComparison.OrdinalIgnoreCase))
-            {
-                value = new WebVTT();
-                return true;
-            }
-
-            if (string.Equals(format, SubtitleFormat.TTML, StringComparison.OrdinalIgnoreCase))
-            {
-                value = new TimedText10();
-                return true;
-            }
-
-            value = null;
-            return false;
-        }
-
-        private Nikse.SubtitleEdit.Core.SubtitleFormats.SubtitleFormat GetWriter(string format)
-        {
-            if (TryGetWriter(format, out var writer))
-            {
-                return writer;
-            }
-
-            throw new ArgumentException("Unsupported format: " + format);
-        }
-
         /// <summary>
         /// Converts the text subtitle to SRT.
         /// </summary>
@@ -325,7 +271,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
         {
             using (await _semaphoreLocks.LockAsync(outputPath, cancellationToken).ConfigureAwait(false))
             {
-                if (!IsCachedSubtitleFresh(outputPath, subtitleStream.Path))
+                if (!IsCachedSubtitleFresh(outputPath, subtitleStream.Path, GetTrackPosition(mediaSource, subtitleStream)))
                 {
                     await ConvertTextSubtitleToSrtInternal(subtitleStream, mediaSource, outputPath, cancellationToken).ConfigureAwait(false);
                 }
@@ -343,66 +289,123 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             };
         }
 
-        // Records "this cache was built from this exact source revision" in a sidecar file next to the cache: "<sizeBytes>:<mtimeTicks>"
+        // Records which track of which source revision a cache was built from, in a file next to the cache:
+        // "<track position in its source>|<sizeBytes>:<mtimeTicks>". Cache files are named by stream number, and that
+        // number moves to another track when a sidecar is added or removed. A source that is not a local file has no
+        // revision, so its record is the position alone.
         private static string GetCacheMetaPath(string cachePath) => cachePath + ".meta";
 
-        private static string FormatCacheMeta(long length, DateTime lastWriteUtc)
-            => string.Create(CultureInfo.InvariantCulture, $"{length}:{lastWriteUtc.Ticks}");
+        private static string FormatCacheMetaTrack(int position)
+            => string.Create(CultureInfo.InvariantCulture, $"{position}|");
 
-        private bool IsCachedSubtitleFresh(string cachePath, string? sourcePath)
+        private static string FormatCacheMeta(int position, long length, DateTime lastWriteUtc)
+            => FormatCacheMetaTrack(position) + string.Create(CultureInfo.InvariantCulture, $"{length}:{lastWriteUtc.Ticks}");
+
+        private static int GetTrackPosition(MediaSourceInfo mediaSource, MediaStream subtitleStream)
+            => EncodingHelper.FindIndex(mediaSource.MediaStreams, subtitleStream);
+
+        private bool IsCachedSubtitleFresh(string cachePath, string? sourcePath, int position)
         {
             if (!File.Exists(cachePath))
             {
                 return false;
             }
 
-            var cacheInfo = _fileSystem.GetFileInfo(cachePath);
-            if (cacheInfo.Length == 0)
-            {
-                return false;
-            }
-
-            if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
-            {
-                return true;
-            }
-
+            var isLocalSource = !string.IsNullOrEmpty(sourcePath) && File.Exists(sourcePath);
             var metaPath = GetCacheMetaPath(cachePath);
             if (!File.Exists(metaPath))
             {
-                // Pre-existing cache from before metadata tracking - regenerate so we can record the source state.
-                return false;
+                // Without a record only a local source can be extracted again to make one, and an empty
+                // file is an extraction that never finished rather than a track with no text.
+                return !isLocalSource && _fileSystem.GetFileInfo(cachePath).Length > 0;
             }
 
             try
             {
-                var sourceInfo = _fileSystem.GetFileInfo(sourcePath);
-                var expected = FormatCacheMeta(sourceInfo.Length, sourceInfo.LastWriteTimeUtc);
                 var actual = File.ReadAllText(metaPath);
+                if (!isLocalSource)
+                {
+                    return actual.StartsWith(FormatCacheMetaTrack(position), StringComparison.Ordinal);
+                }
+
+                var sourceInfo = _fileSystem.GetFileInfo(sourcePath!);
+                var expected = FormatCacheMeta(position, sourceInfo.Length, sourceInfo.LastWriteTimeUtc);
                 return string.Equals(expected, actual, StringComparison.Ordinal);
             }
-            catch (IOException)
+            catch (IOException ex)
             {
+                _logger.LogWarning(ex, "Failed to check subtitle cache metadata for {CachePath}", cachePath);
                 return false;
             }
         }
 
-        private void WriteCacheMeta(string cachePath, string? sourcePath)
+        /// <summary>
+        /// Snapshots the source a cache is about to be built from. Taken before
+        /// extraction starts, so the record written afterwards can only ever
+        /// describe the source state the extraction actually read.
+        /// </summary>
+        /// <param name="sourcePath">The subtitle source, or null when there is none.</param>
+        /// <returns>The snapshot, or null when the source is absent or unreadable.</returns>
+        private SubtitleCacheSource? CaptureCacheSource(string? sourcePath)
         {
             if (string.IsNullOrEmpty(sourcePath))
             {
-                return;
+                return null;
             }
 
             try
             {
+                var takenAtUtc = DateTime.UtcNow;
                 var sourceInfo = _fileSystem.GetFileInfo(sourcePath);
-                if (!sourceInfo.Exists)
+                return sourceInfo.Exists
+                    ? new SubtitleCacheSource(sourcePath, sourceInfo.Length, sourceInfo.LastWriteTimeUtc, takenAtUtc)
+                    : null;
+            }
+            catch (IOException ex)
+            {
+                _logger.LogWarning(ex, "Failed to read subtitle source metadata for {SourcePath}", sourcePath);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Records the cache as built from <paramref name="source"/>, but only
+        /// when that record can be trusted later: the source must still match
+        /// the pre-extraction snapshot, and a whole-second mtime (HFS+) must
+        /// have settled before extraction began, since a same-length rewrite
+        /// inside that second leaves length and mtime unchanged. Otherwise any
+        /// earlier record is removed, so the next request rebuilds the cache.
+        /// </summary>
+        /// <param name="cachePath">The cache file just written.</param>
+        /// <param name="source">The snapshot taken before extraction, or null when the source is not a local file.</param>
+        /// <param name="position">The position of the extracted track within its source.</param>
+        private void WriteCacheMeta(string cachePath, SubtitleCacheSource? source, int position)
+        {
+            var metaPath = GetCacheMetaPath(cachePath);
+            try
+            {
+                if (source is not { } before)
                 {
+                    File.WriteAllText(metaPath, FormatCacheMetaTrack(position));
                     return;
                 }
 
-                File.WriteAllText(GetCacheMetaPath(cachePath), FormatCacheMeta(sourceInfo.Length, sourceInfo.LastWriteTimeUtc));
+                var sourceInfo = _fileSystem.GetFileInfo(before.Path);
+                var unchanged = sourceInfo.Exists
+                    && sourceInfo.Length == before.Length
+                    && sourceInfo.LastWriteTimeUtc == before.LastWriteUtc;
+                if (unchanged && before.IsSettled)
+                {
+                    File.WriteAllText(metaPath, FormatCacheMeta(position, before.Length, before.LastWriteUtc));
+                    return;
+                }
+
+                File.Delete(metaPath);
+                _logger.LogDebug(
+                    "Not recording subtitle cache {CachePath} as fresh: source {SourcePath} {Reason}",
+                    cachePath,
+                    before.Path,
+                    unchanged ? "was modified too recently for its mtime to identify its content" : "changed during extraction");
             }
             catch (IOException ex)
             {
@@ -445,15 +448,16 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                 encodingParam = " -sub_charenc " + encodingParam;
             }
 
-            var args = string.Format(CultureInfo.InvariantCulture, "-y {0} -i \"{1}\" -c:s srt \"{2}\"", encodingParam, inputPath, outputPath);
+            var args = string.Format(CultureInfo.InvariantCulture, "-y {0} -i \"{1}\" -c:s srt \"{2}\"", encodingParam, EncodingUtils.NormalizePath(inputPath), EncodingUtils.NormalizePath(outputPath));
 
+            var source = CaptureCacheSource(inputPath);
             await ExtractSubtitlesForFile(
                 inputPath,
                 args,
                 [outputPath],
                 cancellationToken).ConfigureAwait(false);
 
-            WriteCacheMeta(outputPath, inputPath);
+            WriteCacheMeta(outputPath, source, GetTrackPosition(mediaSource, subtitleStream));
         }
 
         private string GetExtractableSubtitleFormat(MediaStream subtitleStream)
@@ -503,14 +507,20 @@ namespace MediaBrowser.MediaEncoding.Subtitles
         }
 
         /// <inheritdoc />
-        public async Task ExtractAllExtractableSubtitles(MediaSourceInfo mediaSource, CancellationToken cancellationToken)
+        public Task ExtractAllExtractableSubtitles(MediaSourceInfo mediaSource, CancellationToken cancellationToken)
+            => ExtractExtractableSubtitles(mediaSource, mediaSource.MediaStreams, cancellationToken);
+
+        private async Task ExtractExtractableSubtitles(
+            MediaSourceInfo mediaSource,
+            IEnumerable<MediaStream> candidateStreams,
+            CancellationToken cancellationToken)
         {
             var locks = new List<IDisposable>();
             var extractableStreams = new List<MediaStream>();
 
             try
             {
-                var subtitleStreams = mediaSource.MediaStreams
+                var subtitleStreams = candidateStreams
                     .Where(stream => stream is { IsExtractableSubtitleStream: true, SupportsExternalStream: true });
 
                 foreach (var subtitleStream in subtitleStreams)
@@ -521,7 +531,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                         continue;
                     }
 
-                    var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, "." + GetExtractableSubtitleFileExtension(subtitleStream));
+                    var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream, "." + GetExtractableSubtitleFileExtension(subtitleStream));
                     if (outputPath is null)
                     {
                         continue;
@@ -530,7 +540,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                     var releaser = await _semaphoreLocks.LockAsync(outputPath, cancellationToken).ConfigureAwait(false);
 
                     var sourcePath = string.IsNullOrEmpty(subtitleStream.Path) ? mediaSource.Path : subtitleStream.Path;
-                    if (IsCachedSubtitleFresh(outputPath, sourcePath))
+                    if (IsCachedSubtitleFresh(outputPath, sourcePath, GetTrackPosition(mediaSource, subtitleStream)))
                     {
                         releaser.Dispose();
                         continue;
@@ -585,6 +595,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             {
                 var inputPath = _mediaEncoder.GetInputArgument(mksFile, mediaSource);
                 var outputPaths = new List<string>();
+                var positions = new List<int>();
                 var args = string.Format(
                     CultureInfo.InvariantCulture,
                     "-y -i {0}",
@@ -597,7 +608,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                         continue;
                     }
 
-                    var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, "." + GetExtractableSubtitleFileExtension(subtitleStream));
+                    var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream, "." + GetExtractableSubtitleFileExtension(subtitleStream));
                     if (outputPath is null)
                     {
                         continue;
@@ -617,20 +628,22 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                     Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? throw new FileNotFoundException($"Calculated path ({outputPath}) is not valid."));
 
                     outputPaths.Add(outputPath);
+                    positions.Add(streamIndex);
                     args += string.Format(
                         CultureInfo.InvariantCulture,
                         " -map 0:{0} -an -vn -c:s {1}{2} -flush_packets 1 \"{3}\"",
                         streamIndex,
                         outputCodec,
                         outputFormatOption,
-                        outputPath);
+                        EncodingUtils.NormalizePath(outputPath));
                 }
 
+                var source = CaptureCacheSource(mksFile);
                 await ExtractSubtitlesForFile(inputPath, args, outputPaths, cancellationToken).ConfigureAwait(false);
 
-                foreach (var outputPath in outputPaths)
+                for (var i = 0; i < outputPaths.Count; i++)
                 {
-                    WriteCacheMeta(outputPath, mksFile);
+                    WriteCacheMeta(outputPaths[i], source, positions[i]);
                 }
             }
         }
@@ -642,6 +655,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
         {
             var inputPath = _mediaEncoder.GetInputArgument(mediaSource.Path, mediaSource);
             var outputPaths = new List<string>();
+            var positions = new List<int>();
             var args = string.Format(
                 CultureInfo.InvariantCulture,
                 "-y -i {0}",
@@ -655,7 +669,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                     continue;
                 }
 
-                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, "." + GetExtractableSubtitleFileExtension(subtitleStream));
+                var outputPath = GetSubtitleCachePath(mediaSource, subtitleStream, "." + GetExtractableSubtitleFileExtension(subtitleStream));
                 if (outputPath is null)
                 {
                     continue;
@@ -675,22 +689,24 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                 Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? throw new FileNotFoundException($"Calculated path ({outputPath}) is not valid."));
 
                 outputPaths.Add(outputPath);
+                positions.Add(streamIndex);
                 args += string.Format(
                     CultureInfo.InvariantCulture,
                     " -map 0:{0} -an -vn -c:s {1}{2} -flush_packets 1 \"{3}\"",
                     streamIndex,
                     outputCodec,
                     outputFormatOption,
-                    outputPath);
+                    EncodingUtils.NormalizePath(outputPath));
             }
 
             if (outputPaths.Count > 0)
             {
+                var source = CaptureCacheSource(mediaSource.Path);
                 await ExtractSubtitlesForFile(inputPath, args, outputPaths, cancellationToken).ConfigureAwait(false);
 
-                foreach (var outputPath in outputPaths)
+                for (var i = 0; i < outputPaths.Count; i++)
                 {
-                    WriteCacheMeta(outputPath, mediaSource.Path);
+                    WriteCacheMeta(outputPaths[i], source, positions[i]);
                 }
             }
         }
@@ -701,6 +717,12 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             IReadOnlyList<string> outputPaths,
             CancellationToken cancellationToken)
         {
+            // A record describes a finished extraction, so none may outlive the start of the next one.
+            foreach (var outputPath in outputPaths)
+            {
+                File.Delete(GetCacheMetaPath(outputPath));
+            }
+
             var (exitCode, ffmpegError) = await RunSubtitleExtractionProcess(args, cancellationToken).ConfigureAwait(false);
 
             var failed = false;
@@ -729,7 +751,9 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             {
                 foreach (var outputPath in outputPaths)
                 {
-                    if (!File.Exists(outputPath) || _fileSystem.GetFileInfo(outputPath).Length == 0)
+                    // A track whose packets carry no text comes out as an empty file from a successful run.
+                    // That is its content; failing it would leave the file's other tracks unrecorded.
+                    if (!File.Exists(outputPath) || (exitCode != 0 && _fileSystem.GetFileInfo(outputPath).Length == 0))
                     {
                         _logger.LogError("ffmpeg subtitle extraction failed for {InputPath} to {OutputPath}", inputPath, outputPath);
                         failed = true;
@@ -792,10 +816,10 @@ namespace MediaBrowser.MediaEncoding.Subtitles
         {
             using (await _semaphoreLocks.LockAsync(outputPath, cancellationToken).ConfigureAwait(false))
             {
-                if (!File.Exists(outputPath) || _fileSystem.GetFileInfo(outputPath).Length == 0)
+                var sourcePath = subtitleStream.IsExternal ? subtitleStream.Path : mediaSource.Path;
+                var subtitleStreamIndex = GetTrackPosition(mediaSource, subtitleStream);
+                if (!IsCachedSubtitleFresh(outputPath, sourcePath, subtitleStreamIndex))
                 {
-                    var subtitleStreamIndex = EncodingHelper.FindIndex(mediaSource.MediaStreams, subtitleStream);
-
                     var args = _mediaEncoder.GetInputArgument(mediaSource.Path, mediaSource);
 
                     if (subtitleStream.IsExternal)
@@ -803,12 +827,14 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                         args = _mediaEncoder.GetExternalSubtitleInputArgument(subtitleStream.Path);
                     }
 
+                    var source = CaptureCacheSource(sourcePath);
                     await ExtractTextSubtitleInternal(
                         args,
                         subtitleStreamIndex,
                         outputCodec,
                         outputPath,
                         cancellationToken).ConfigureAwait(false);
+                    WriteCacheMeta(outputPath, source, subtitleStreamIndex);
                 }
             }
         }
@@ -831,7 +857,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                 inputPath,
                 subtitleStreamIndex,
                 outputCodec,
-                outputPath);
+                EncodingUtils.NormalizePath(outputPath));
 
             await ExtractSubtitlesForFile(
                 inputPath,
@@ -902,7 +928,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
                 }
                 catch (OperationCanceledException)
                 {
-                    process.Kill(true);
+                    process.Kill();
                     exitCode = -1;
                 }
 
@@ -956,9 +982,12 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             }
         }
 
-        private string? GetSubtitleCachePath(MediaSourceInfo mediaSource, int subtitleStreamIndex, string outputSubtitleExtension)
+        // An embedded track is named by its place in the file, which stays put when a sidecar is added
+        // or removed. Its stream number does not, and naming by that number extracted it all again.
+        private string? GetSubtitleCachePath(MediaSourceInfo mediaSource, MediaStream subtitleStream, string outputSubtitleExtension)
         {
-            return _pathManager.GetSubtitlePath(mediaSource.Id, subtitleStreamIndex, outputSubtitleExtension);
+            var number = subtitleStream.IsExternal ? subtitleStream.Index : GetTrackPosition(mediaSource, subtitleStream);
+            return _pathManager.GetSubtitlePath(mediaSource.Id, number, outputSubtitleExtension);
         }
 
         /// <inheritdoc />
@@ -969,7 +998,7 @@ namespace MediaBrowser.MediaEncoding.Subtitles
 
             if (path.EndsWith(".mks", StringComparison.OrdinalIgnoreCase))
             {
-                var cachePath = GetSubtitleCachePath(mediaSource, subtitleStream.Index, "." + subtitleCodec);
+                var cachePath = GetSubtitleCachePath(mediaSource, subtitleStream, "." + subtitleCodec);
                 if (cachePath is not null)
                 {
                     path = cachePath;
@@ -1044,6 +1073,21 @@ namespace MediaBrowser.MediaEncoding.Subtitles
             public string Format { get; init; }
 
             public bool IsExternal { get; init; }
+        }
+
+        /// <summary>A subtitle source's length and mtime, snapshotted before a cache is built from it.</summary>
+        private readonly record struct SubtitleCacheSource(string Path, long Length, DateTime LastWriteUtc, DateTime TakenAtUtc)
+        {
+            private static readonly TimeSpan CoarseMtimeSettling = TimeSpan.FromSeconds(2);
+
+            /// <summary>
+            /// Gets a value indicating whether the mtime identifies the content: true when it
+            /// carries sub-second precision, or when the snapshot was taken after the
+            /// whole-second mtime's ambiguity window closed.
+            /// </summary>
+            public bool IsSettled
+                => LastWriteUtc.Ticks % TimeSpan.TicksPerSecond != 0
+                    || TakenAtUtc >= LastWriteUtc + CoarseMtimeSettling;
         }
     }
 }

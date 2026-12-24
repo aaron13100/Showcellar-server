@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-02, 2026-11-15, 2026-12-23.
 using System;
 using Jellyfin.Database.Implementations.Entities;
 using Microsoft.EntityFrameworkCore;
@@ -35,9 +36,11 @@ public class BaseItemConfiguration : IEntityTypeConfiguration<BaseItemEntity>
 
         builder.HasIndex(e => e.Path);
         builder.HasIndex(e => e.ParentId);
-        builder.HasIndex(e => e.OwnerId);
+        builder.HasIndex(e => e.OwnerId)
+            .HasFilter("\"OwnerId\" IS NOT NULL");
         builder.HasIndex(e => e.Name);
-        builder.HasIndex(e => new { e.ExtraType, e.OwnerId });
+        builder.HasIndex(e => new { e.ExtraType, e.OwnerId })
+            .HasFilter("\"ExtraType\" IS NOT NULL");
         builder.HasIndex(e => e.PresentationUniqueKey);
         // covering index
         builder.HasIndex(e => new { e.TopParentId, e.Id });
@@ -61,6 +64,11 @@ public class BaseItemConfiguration : IEntityTypeConfiguration<BaseItemEntity>
         builder.HasIndex(e => new { e.TopParentId, e.MediaType, e.IsVirtualItem, e.DateCreated });
         // resume
         builder.HasIndex(e => new { e.MediaType, e.TopParentId, e.IsVirtualItem, e.PresentationUniqueKey });
+        // alternate versions of an item, e.g. resolving the played date of a version onto its primary.
+        // Filtered: almost no item has a primary version, and an index covering those rows too would tempt
+        // the planner into serving "PrimaryVersionId IS NULL" - true for the whole library - out of it.
+        builder.HasIndex(e => e.PrimaryVersionId)
+            .HasFilter("\"PrimaryVersionId\" IS NOT NULL");
         // sorted library queries (e.g., Series sorted by SortName)
         builder.HasIndex(e => new { e.Type, e.TopParentId, e.SortName });
         // NextUp: per-series episode ordering (index seek + range scan on season/episode)
@@ -72,6 +80,7 @@ public class BaseItemConfiguration : IEntityTypeConfiguration<BaseItemEntity>
         // Latest TV: episode count per season, season count per series
         builder.HasIndex(e => e.SeasonId);
         builder.HasIndex(e => e.SeriesId);
+        builder.HasIndex(e => e.PermalinkContentId);
 
         // Items/Counts: SELECT Type, COUNT(*) GROUP BY Type filtered by TopParentId.
         builder.HasIndex(e => new { e.TopParentId, e.Type, e.IsVirtualItem })

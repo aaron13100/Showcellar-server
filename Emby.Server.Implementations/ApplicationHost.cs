@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-26, 2026-07-29, 2026-07-30, 2026-08-29, 2026-08-30, 2026-09-02, 2026-09-08, 2026-09-09, 2026-09-14, 2026-09-19, 2026-09-27, 2026-09-28, 2026-10-01, 2026-10-02, 2026-10-04, 2026-10-06, 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-03, 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-20, 2026-12-21, 2026-12-23.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -29,6 +30,8 @@ using Emby.Server.Implementations.Library;
 using Emby.Server.Implementations.Library.Search;
 using Emby.Server.Implementations.Library.SimilarItems;
 using Emby.Server.Implementations.Localization;
+using Emby.Server.Implementations.Permalinks;
+using Emby.Server.Implementations.PlaybackPreparation;
 using Emby.Server.Implementations.Playlists;
 using Emby.Server.Implementations.Plugins;
 using Emby.Server.Implementations.QuickConnect;
@@ -39,6 +42,8 @@ using Emby.Server.Implementations.SyncPlay;
 using Emby.Server.Implementations.TV;
 using Emby.Server.Implementations.Updates;
 using Jellyfin.Api.Helpers;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Drawing;
 using Jellyfin.MediaEncoding.Hls.Playlist;
 using Jellyfin.Networking.Manager;
@@ -47,6 +52,7 @@ using Jellyfin.Server.Implementations.FullSystemBackup;
 using Jellyfin.Server.Implementations.Item;
 using Jellyfin.Server.Implementations.MediaSegments;
 using Jellyfin.Server.Implementations.SystemBackupService;
+using Jellyfin.Server.Implementations.Users;
 using MediaBrowser.Common;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Events;
@@ -71,7 +77,9 @@ using MediaBrowser.Controller.Lyrics;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.MediaSegments;
 using MediaBrowser.Controller.Net;
+using MediaBrowser.Controller.Permalinks;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.PlaybackPreparation;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.QuickConnect;
@@ -81,6 +89,7 @@ using MediaBrowser.Controller.Sorting;
 using MediaBrowser.Controller.Subtitles;
 using MediaBrowser.Controller.SyncPlay;
 using MediaBrowser.Controller.TV;
+using MediaBrowser.Controller.Watchlist;
 using MediaBrowser.LocalMetadata.Savers;
 using MediaBrowser.MediaEncoding.BdInfo;
 using MediaBrowser.MediaEncoding.Subtitles;
@@ -109,6 +118,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Prometheus.DotNetRuntime;
 using static MediaBrowser.Controller.Extensions.ConfigurationExtensions;
@@ -175,7 +185,8 @@ namespace Emby.Server.Implementations
                 this,
                 ConfigurationManager.Configuration,
                 ApplicationPaths.PluginsPath,
-                ApplicationVersion);
+                ApplicationVersion,
+                startupConfig["BundledIntroSkipper:Path"]);
         }
 
         /// <summary>
@@ -417,6 +428,8 @@ namespace Emby.Server.Implementations
         {
             Logger.LogInformation("Running startup tasks");
 
+            EnsureStartupWizardIntegrity();
+
             Resolve<ITaskManager>().AddTasks(GetExports<IScheduledTask>(false));
 
             ConfigurationManager.ConfigurationUpdated += OnConfigurationUpdated;
@@ -436,6 +449,24 @@ namespace Emby.Server.Implementations
             return Task.CompletedTask;
         }
 
+        private void EnsureStartupWizardIntegrity()
+        {
+            if (ConfigurationManager.CommonConfiguration.IsStartupWizardCompleted)
+            {
+                return;
+            }
+
+            var hasConfiguredAdministrator = Resolve<IUserManager>().GetUsers()
+                .Any(user => user.HasPermission(PermissionKind.IsAdministrator) && !string.IsNullOrEmpty(user.Password));
+
+            if (hasConfiguredAdministrator)
+            {
+                Logger.LogWarning("The startup wizard is marked incomplete but a configured administrator already exists. Marking setup as completed to prevent the unauthenticated setup endpoints from being reachable.");
+                ConfigurationManager.Configuration.IsStartupWizardCompleted = true;
+                ConfigurationManager.SaveConfiguration();
+            }
+        }
+
         /// <inheritdoc/>
         public void Init(IServiceCollection serviceCollection)
         {
@@ -443,7 +474,12 @@ namespace Emby.Server.Implementations
 
             ConfigurationManager.AddParts(GetExports<IConfigurationFactory>());
 
-            NetManager = new NetworkManager(ConfigurationManager, _startupConfig, LoggerFactory.CreateLogger<NetworkManager>());
+            // The DI container never disposes an instance registration, and the
+            // network manager's static NetworkChange subscriptions would otherwise
+            // keep this whole host reachable after an in-process restart.
+            var networkManager = new NetworkManager(ConfigurationManager, _startupConfig, LoggerFactory.CreateLogger<NetworkManager>());
+            NetManager = networkManager;
+            _disposableParts.Add(networkManager);
 
             // Initialize runtime stat collection
             if (ConfigurationManager.Configuration.EnableMetrics)
@@ -527,6 +563,7 @@ namespace Emby.Server.Implementations
             serviceCollection.AddSingleton<IBlurayExaminer, BdInfoExaminer>();
 
             serviceCollection.AddSingleton<IUserDataManager, UserDataManager>();
+            serviceCollection.AddSingleton<EpisodeContentEndPolicy>();
 
             serviceCollection.AddSingleton<BaseItemRepository>();
             serviceCollection.AddSingleton<IItemRepository>(sp => sp.GetRequiredService<BaseItemRepository>());
@@ -552,7 +589,20 @@ namespace Emby.Server.Implementations
             serviceCollection.AddTransient(provider => new Lazy<IProviderManager>(provider.GetRequiredService<IProviderManager>));
             serviceCollection.AddTransient(provider => new Lazy<IUserViewManager>(provider.GetRequiredService<IUserViewManager>));
             serviceCollection.AddTransient(provider => new Lazy<IExternalDataManager>(provider.GetRequiredService<IExternalDataManager>));
+            serviceCollection.AddTransient(provider => new Lazy<ILibraryManager>(provider.GetRequiredService<ILibraryManager>));
+            serviceCollection.AddTransient(provider => new Lazy<IPermalinkManager>(
+                provider.GetRequiredService<IPermalinkManager>));
             serviceCollection.AddSingleton<ILibraryManager, LibraryManager>();
+            serviceCollection.AddSingleton(TimeProvider.System);
+            serviceCollection.AddSingleton<MediaContentIdentifier>();
+            serviceCollection.AddSingleton<MediaPermalinkRepository>();
+            serviceCollection.AddSingleton<LegacyMediaPermalinkRepository>();
+            serviceCollection.AddSingleton<PermalinkManager>();
+            serviceCollection.AddSingleton<IPermalinkManager>(provider => provider.GetRequiredService<PermalinkManager>());
+            serviceCollection.AddSingleton<ILegacyPermalinkImporter, LegacyPermalinkImport>();
+            serviceCollection.AddSingleton<IPlaybackPreparationService, PlaybackPreparationService>();
+            serviceCollection.AddSingleton<IHostedService, PlaybackPreparationHost>();
+            serviceCollection.AddSingleton<IWatchlistManager, WatchlistManager>();
             serviceCollection.AddSingleton<NamingOptions>();
             serviceCollection.AddSingleton<VideoListResolver>();
 
@@ -575,6 +625,7 @@ namespace Emby.Server.Implementations
             serviceCollection.AddSingleton<IMediaSourceManager, MediaSourceManager>();
 
             serviceCollection.AddSingleton<ISubtitleManager, SubtitleManager>();
+            Emby.Server.Implementations.Subtitles.ExternalSubtitleProvider.Register(serviceCollection, ApplicationPaths, Logger);
             serviceCollection.AddSingleton<ILyricManager, LyricManager>();
 
             serviceCollection.AddSingleton<IProviderManager, ProviderManager>();
@@ -599,7 +650,7 @@ namespace Emby.Server.Implementations
             serviceCollection.AddSingleton<IAuthService, AuthService>();
             serviceCollection.AddSingleton<IQuickConnect, QuickConnectManager>();
 
-            serviceCollection.AddSingleton<ISubtitleParser, SubtitleEditParser>();
+            serviceCollection.AddSingleton<ISubtitleParser, SubtitleParser>();
             serviceCollection.AddSingleton<ISubtitleEncoder, SubtitleEncoder>();
             serviceCollection.AddSingleton<IKeyframeManager, KeyframeManager>();
 

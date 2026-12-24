@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-24.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -14,6 +15,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Providers;
+using Microsoft.Extensions.Logging;
 using TMDbLib.Objects.Find;
 using TMDbLib.Objects.General;
 using TMDbLib.Objects.Search;
@@ -28,6 +30,7 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.Movies
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILibraryManager _libraryManager;
         private readonly TmdbClientManager _tmdbClientManager;
+        private readonly ILogger<TmdbMovieProvider> _logger;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TmdbMovieProvider"/> class.
@@ -35,14 +38,17 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.Movies
         /// <param name="libraryManager">The <see cref="ILibraryManager"/>.</param>
         /// <param name="httpClientFactory">The <see cref="IHttpClientFactory"/>.</param>
         /// <param name="tmdbClientManager">The <see cref="TmdbClientManager"/>.</param>
+        /// <param name="logger">The logger.</param>
         public TmdbMovieProvider(
             ILibraryManager libraryManager,
             TmdbClientManager tmdbClientManager,
-            IHttpClientFactory httpClientFactory)
+            IHttpClientFactory httpClientFactory,
+            ILogger<TmdbMovieProvider> logger)
         {
             _libraryManager = libraryManager;
             _tmdbClientManager = tmdbClientManager;
             _httpClientFactory = httpClientFactory;
+            _logger = logger;
         }
 
         /// <inheritdoc />
@@ -145,7 +151,35 @@ namespace MediaBrowser.Providers.Plugins.Tmdb.Movies
                 remoteSearchResults[i] = remoteSearchResult;
             }
 
+            await Task.WhenAll(remoteSearchResults.Select(result => AddImdbIdAsync(result, searchInfo, cancellationToken))).ConfigureAwait(false);
+
             return remoteSearchResults;
+        }
+
+        /// <summary>
+        /// Adds the IMDb id that TMDb leaves out of its search results, so the same film found by another provider is recognised.
+        /// </summary>
+        private async Task AddImdbIdAsync(RemoteSearchResult result, MovieInfo searchInfo, CancellationToken cancellationToken)
+        {
+            var tmdbId = result.GetProviderId(MetadataProvider.Tmdb)!;
+            try
+            {
+                var movie = await _tmdbClientManager
+                    .GetMovieAsync(
+                        int.Parse(tmdbId, CultureInfo.InvariantCulture),
+                        searchInfo.MetadataLanguage,
+                        TmdbUtils.GetImageLanguagesParam(searchInfo.MetadataLanguage, searchInfo.MetadataCountryCode),
+                        searchInfo.MetadataCountryCode,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                result.TrySetProviderId(MetadataProvider.Imdb, movie?.ImdbId);
+            }
+#pragma warning disable CA1031 // The film stays a valid choice without its IMDb id, and one failure must not drop the others.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                _logger.LogWarning(ex, "Could not read the IMDb id of TMDb movie {TmdbId}", tmdbId);
+            }
         }
 
         /// <inheritdoc />

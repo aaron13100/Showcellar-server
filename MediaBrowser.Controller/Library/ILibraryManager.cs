@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-11, 2026-11-15, 2026-12-23.
 #pragma warning disable CA1002, CS1591
 
 using System;
@@ -82,6 +83,19 @@ namespace MediaBrowser.Controller.Library
             Type expectedVideoType,
             Folder? parent,
             CollectionType? collectionType);
+
+        /// <summary>Refines a generic video using its existing database record.</summary>
+        /// <param name="item">The persisted generic video.</param>
+        /// <param name="targetType">The concrete video classification.</param>
+        /// <param name="cancellationToken">The caller's cancellation token.</param>
+        /// <param name="currentPath">The current filename after a recognized container conversion, or null to retain it.</param>
+        /// <returns>The same record with the concrete runtime type.</returns>
+        Task<Video> RefineVideoKindAsync(Video item, Type targetType, CancellationToken cancellationToken, string? currentPath = null);
+
+        /// <summary>Finds stored records for a filename, including pending and owned files.</summary>
+        /// <param name="path">The current library filename.</param>
+        /// <returns>Canonical records for that physical path, retaining genuine ambiguity.</returns>
+        IReadOnlyList<Video> GetMediaFileRecords(string path);
 
         /// <summary>
         /// Resolves a set of files into a list of BaseItem.
@@ -201,6 +215,19 @@ namespace MediaBrowser.Controller.Library
         /// <returns>BaseItem.</returns>
         /// <exception cref="ArgumentNullException"><paramref name="id"/> is <c>null</c>.</exception>
         BaseItem? GetItemById(Guid id);
+
+        /// <summary>
+        /// Gets the registered instance of an item without reading the database.
+        /// </summary>
+        /// <remarks>
+        /// Writers that mutate an item and save it must share one instance: a copy saved
+        /// later overwrites changes made to the registered one, as when a library scan saving
+        /// its own copy of a collection deleted the member the API had just added. Unlike
+        /// <see cref="GetItemById(Guid)"/>, an unregistered item yields <c>null</c> here.
+        /// </remarks>
+        /// <param name="id">The id.</param>
+        /// <returns>The registered item, or <c>null</c> when none is registered.</returns>
+        BaseItem? GetRegisteredItem(Guid id);
 
         /// <summary>
         /// Gets the item by id, as T.
@@ -476,6 +503,25 @@ namespace MediaBrowser.Controller.Library
             CollectionType? viewType,
             string sortName,
             string uniqueId);
+
+        /// <summary>
+        /// Gets the identifier of a named user view.
+        /// </summary>
+        /// <param name="user">The user.</param>
+        /// <param name="name">The name.</param>
+        /// <param name="parentId">The parent identifier.</param>
+        /// <param name="viewType">Type of the view.</param>
+        /// <returns>The named view identifier.</returns>
+        Guid GetNamedViewId(User user, string name, Guid parentId, CollectionType? viewType);
+
+        /// <summary>
+        /// Gets the identifier of a shadow view.
+        /// </summary>
+        /// <param name="name">The name of the parent.</param>
+        /// <param name="parentId">The parent identifier.</param>
+        /// <param name="viewType">Type of the view.</param>
+        /// <returns>The shadow view identifier.</returns>
+        Guid GetShadowViewId(string name, Guid parentId, CollectionType? viewType);
 
         /// <summary>
         /// Gets the shadow view.

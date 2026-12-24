@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-04, 2026-12-05, 2026-12-13, 2026-12-17, 2026-12-22, 2026-12-23, 2026-12-24.
 #nullable disable
 
 using System;
@@ -15,6 +16,7 @@ using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Database.Implementations.Entities.Security;
 using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Extensions;
+using MediaBrowser.Common;
 using MediaBrowser.Common.Events;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller;
@@ -36,7 +38,6 @@ using MediaBrowser.Model.Library;
 using MediaBrowser.Model.Querying;
 using MediaBrowser.Model.Session;
 using MediaBrowser.Model.SyncPlay;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Episode = MediaBrowser.Controller.Entities.TV.Episode;
@@ -58,6 +59,7 @@ namespace Emby.Server.Implementations.Session
         private readonly IDtoService _dtoService;
         private readonly IImageProcessor _imageProcessor;
         private readonly IMediaSourceManager _mediaSourceManager;
+        private readonly EpisodeContentEndPolicy _episodeContentEndPolicy;
         private readonly IServerApplicationHost _appHost;
         private readonly IDeviceManager _deviceManager;
         private readonly CancellationTokenRegistration _shutdownCallback;
@@ -66,6 +68,10 @@ namespace Emby.Server.Implementations.Session
 
         private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _activeLiveStreamSessions
             = new(StringComparer.OrdinalIgnoreCase);
+
+        private readonly TranscodeProgressHealthTracker _transcodeProgressHealth = new();
+
+        private readonly BackgroundSaveCoalescer<Guid> _userActivitySaves;
 
         private Timer _idleTimer;
         private Timer _inactiveTimer;
@@ -88,6 +94,7 @@ namespace Emby.Server.Implementations.Session
         /// <param name="appHost">Instance of <see cref="IServerApplicationHost"/> interface.</param>
         /// <param name="deviceManager">Instance of <see cref="IDeviceManager"/> interface.</param>
         /// <param name="mediaSourceManager">Instance of <see cref="IMediaSourceManager"/> interface.</param>
+        /// <param name="episodeContentEndPolicy">Instance of <see cref="EpisodeContentEndPolicy"/>.</param>
         /// <param name="hostApplicationLifetime">Instance of <see cref="IHostApplicationLifetime"/> interface.</param>
         public SessionManager(
             ILogger<SessionManager> logger,
@@ -102,9 +109,11 @@ namespace Emby.Server.Implementations.Session
             IServerApplicationHost appHost,
             IDeviceManager deviceManager,
             IMediaSourceManager mediaSourceManager,
+            EpisodeContentEndPolicy episodeContentEndPolicy,
             IHostApplicationLifetime hostApplicationLifetime)
         {
             _logger = logger;
+            _userActivitySaves = new BackgroundSaveCoalescer<Guid>(logger, "last activity of user");
             _eventManager = eventManager;
             _userDataManager = userDataManager;
             _config = serverConfigurationManager;
@@ -116,6 +125,7 @@ namespace Emby.Server.Implementations.Session
             _appHost = appHost;
             _deviceManager = deviceManager;
             _mediaSourceManager = mediaSourceManager;
+            _episodeContentEndPolicy = episodeContentEndPolicy;
             _shutdownCallback = hostApplicationLifetime.ApplicationStopping.Register(OnApplicationStopping);
 
             _deviceManager.DeviceOptionsUpdated += OnDeviceManagerDeviceOptionsUpdated;
@@ -241,7 +251,7 @@ namespace Emby.Server.Implementations.Session
         /// <param name="remoteEndPoint">The remote end point.</param>
         /// <param name="user">The user.</param>
         /// <returns>SessionInfo.</returns>
-        public async Task<SessionInfo> LogSessionActivity(
+        public Task<SessionInfo> LogSessionActivity(
             string appName,
             string appVersion,
             string deviceId,
@@ -266,15 +276,9 @@ namespace Emby.Server.Implementations.Session
 
                 if ((activityDate - userLastActivityDate).TotalSeconds > 60)
                 {
-                    try
-                    {
-                        user.LastActivityDate = activityDate;
-                        await _userManager.UpdateUserAsync(user).ConfigureAwait(false);
-                    }
-                    catch (DbUpdateConcurrencyException)
-                    {
-                        _logger.LogDebug("Error updating user's last activity date due to concurrency conflict. This is an expected event.");
-                    }
+                    // The caller reads this copy of the user afterwards; the stored value is written off the request path.
+                    user.LastActivityDate = activityDate;
+                    _userActivitySaves.Start(user.Id, () => _userManager.UpdateLastActivityAsync(user.Id, activityDate));
                 }
             }
 
@@ -288,7 +292,7 @@ namespace Emby.Server.Implementations.Session
                     });
             }
 
-            return session;
+            return Task.FromResult(session);
         }
 
         /// <inheritdoc />
@@ -386,7 +390,7 @@ namespace Emby.Server.Implementations.Session
         /// Updates the now playing item id.
         /// </summary>
         /// <returns>Task.</returns>
-        private async Task UpdateNowPlayingItem(SessionInfo session, PlaybackProgressInfo info, BaseItem libraryItem, bool updateLastCheckInTime)
+        private async Task UpdateNowPlayingItem(SessionInfo session, PlaybackProgressInfo info, BaseItem libraryItem, bool updateLastCheckInTime, bool isPlaybackStart = false)
         {
             if (session is null)
             {
@@ -402,7 +406,8 @@ namespace Emby.Server.Implementations.Session
             {
                 var current = session.NowPlayingItem;
 
-                if (current is null || !info.ItemId.Equals(current.Id))
+                // A start is read afresh: the streams kept here are the ones the player was given.
+                if (isPlaybackStart || current is null || !info.ItemId.Equals(current.Id))
                 {
                     var runtimeTicks = libraryItem.RunTimeTicks;
 
@@ -457,6 +462,15 @@ namespace Emby.Server.Implementations.Session
             session.PlayState.RepeatMode = info.RepeatMode;
             session.PlayState.PlaybackOrder = info.PlaybackOrder;
             session.PlaylistItemId = info.PlaylistItemId;
+
+            // A start or progress report that carries the client's queue replaces the stored one, so remote control and
+            // SyncPlay see the queue as it is now rather than as it was at the last stop. Reports that omit it (null; the
+            // web client's periodic progress ticks) keep the stored queue, and so does an empty one, which cannot describe
+            // a session that is playing an item.
+            if (info.NowPlayingQueue?.Length > 0)
+            {
+                session.NowPlayingQueue = info.NowPlayingQueue;
+            }
         }
 
         /// <summary>
@@ -772,7 +786,7 @@ namespace Emby.Server.Implementations.Session
                 ? null
                 : GetNowPlayingItem(session, info.ItemId);
 
-            await UpdateNowPlayingItem(session, info, libraryItem, true).ConfigureAwait(false);
+            await UpdateNowPlayingItem(session, info, libraryItem, true, true).ConfigureAwait(false);
 
             if (!string.IsNullOrEmpty(session.DeviceId) && info.PlayMethod != PlayMethod.Transcode)
             {
@@ -921,9 +935,10 @@ namespace Emby.Server.Implementations.Session
             if (libraryItem is not null && !isAutomated)
             {
                 var progressItem = GetProgressItem(libraryItem, info.MediaSourceId);
+                var selections = GetRememberableSelections(info);
                 foreach (var user in users)
                 {
-                    OnPlaybackProgress(user, progressItem, info);
+                    OnPlaybackProgress(user, progressItem, info, selections);
                 }
             }
 
@@ -960,7 +975,7 @@ namespace Emby.Server.Implementations.Session
             StartCheckTimers();
         }
 
-        private void OnPlaybackProgress(User user, BaseItem item, PlaybackProgressInfo info)
+        private void OnPlaybackProgress(User user, BaseItem item, PlaybackProgressInfo info, (int? Audio, int? Subtitle) selections)
         {
             var data = _userDataManager.GetUserData(user, item);
 
@@ -970,11 +985,12 @@ namespace Emby.Server.Implementations.Session
 
             if (positionTicks.HasValue)
             {
-                _userDataManager.UpdatePlayState(item, data, positionTicks.Value);
+                var contentEndTicks = item is Episode episodeItem ? _episodeContentEndPolicy.GetEpisodeContentEnd(episodeItem)?.ContentEndTicks : null;
+                _userDataManager.UpdatePlayState(item, data, positionTicks.Value, contentEndTicks);
                 changed = true;
             }
 
-            var tracksChanged = UpdatePlaybackSettings(user, info, data);
+            var tracksChanged = UpdatePlaybackSettings(user, selections, data);
             if (tracksChanged)
             {
                 changed = true;
@@ -993,52 +1009,40 @@ namespace Emby.Server.Implementations.Session
                 }
             }
 
-            if ((!user.RememberAudioSelections && info.AudioStreamIndex.HasValue)
-                || (!user.RememberSubtitleSelections && info.SubtitleStreamIndex.HasValue))
+            if (!user.RememberAudioSelections || !user.RememberSubtitleSelections)
             {
                 _userDataManager.ResetPlaybackStreamSelections(user, item);
             }
         }
 
-        private static bool UpdatePlaybackSettings(User user, PlaybackProgressInfo info, UserItemData data)
+        // A player reports positions in the stream list it was started with. Once that list has changed, a position can
+        // name another track, so only one that still names the same track is fit to remember.
+        private (int? Audio, int? Subtitle) GetRememberableSelections(PlaybackProgressInfo info)
         {
-            var changed = false;
-
-            if (user.RememberAudioSelections)
+            var played = info.Item?.MediaStreams;
+            if ((info.AudioStreamIndex is null && info.SubtitleStreamIndex is null)
+                || played is null
+                || played.Length == 0
+                || !Guid.TryParse(info.MediaSourceId, out var sourceId))
             {
-                if (info.AudioStreamIndex.HasValue && data.AudioStreamIndex != info.AudioStreamIndex)
-                {
-                    data.AudioStreamIndex = info.AudioStreamIndex;
-                    changed = true;
-                }
-            }
-            else
-            {
-                if (data.AudioStreamIndex.HasValue)
-                {
-                    data.AudioStreamIndex = null;
-                    changed = true;
-                }
+                return (info.AudioStreamIndex, info.SubtitleStreamIndex);
             }
 
-            if (user.RememberSubtitleSelections)
-            {
-                if (info.SubtitleStreamIndex.HasValue && data.SubtitleStreamIndex != info.SubtitleStreamIndex)
-                {
-                    data.SubtitleStreamIndex = info.SubtitleStreamIndex;
-                    changed = true;
-                }
-            }
-            else
-            {
-                if (data.SubtitleStreamIndex.HasValue)
-                {
-                    data.SubtitleStreamIndex = null;
-                    changed = true;
-                }
-            }
+            var current = _mediaSourceManager.GetMediaStreams(sourceId);
+            return (
+                Verified(info.AudioStreamIndex, MediaStreamType.Audio),
+                Verified(info.SubtitleStreamIndex, MediaStreamType.Subtitle));
 
-            return changed;
+            int? Verified(int? index, MediaStreamType type)
+                => index.HasValue && StreamTrackIdentity.FindSameTrack(played, current, type, index.Value) == index ? index : null;
+        }
+
+        // The data is a copy that may be older than the stored row, so it carries only what this report states.
+        private static bool UpdatePlaybackSettings(User user, (int? Audio, int? Subtitle) selections, UserItemData data)
+        {
+            data.AudioStreamIndex = user.RememberAudioSelections ? selections.Audio : null;
+            data.SubtitleStreamIndex = user.RememberSubtitleSelections ? selections.Subtitle : null;
+            return data.AudioStreamIndex.HasValue || data.SubtitleStreamIndex.HasValue;
         }
 
         /// <summary>
@@ -1171,7 +1175,8 @@ namespace Emby.Server.Implementations.Session
             bool playedToCompletion;
             if (positionTicks.HasValue)
             {
-                playedToCompletion = _userDataManager.UpdatePlayState(item, data, positionTicks.Value);
+                var contentEndTicks = item is Episode episodeItem ? _episodeContentEndPolicy.GetEpisodeContentEnd(episodeItem)?.ContentEndTicks : null;
+                playedToCompletion = _userDataManager.UpdatePlayState(item, data, positionTicks.Value, contentEndTicks);
             }
             else
             {
@@ -1447,6 +1452,8 @@ namespace Emby.Server.Implementations.Session
 
             if (item is IItemByName byName)
             {
+                // A by-name item tags containers as well as leaves: a music genre tags its artists,
+                // and a by-name artist row is not a folder, so IsFolder does not exclude it here.
                 return byName.GetTaggedItems(new InternalItemsQuery(user)
                 {
                     IsFolder = false,
@@ -1461,7 +1468,7 @@ namespace Emby.Server.Implementations.Session
                     },
                     IsVirtualItem = false,
                     OrderBy = new[] { (ItemSortBy.SortName, SortOrder.Ascending) }
-                });
+                }).Where(i => i is not IItemByName);
             }
 
             if (item.IsFolder)
@@ -1538,11 +1545,52 @@ namespace Emby.Server.Implementations.Session
             return SendMessageToSession(session, SessionMessageType.Playstate, command, cancellationToken);
         }
 
-        private static void AssertCanControl(SessionInfo session, SessionInfo controllingSession)
+        private void AssertCanControl(SessionInfo session, SessionInfo controllingSession)
         {
             ArgumentNullException.ThrowIfNull(session);
 
             ArgumentNullException.ThrowIfNull(controllingSession);
+
+            var controllingUserId = controllingSession.UserId;
+
+            // Controlling a session is always allowed when:
+            // - the caller has no associated user (an API key, which is a privileged context),
+            // - the target session is public (has no owning user), or
+            // - the caller's user is associated with the target session.
+            // Controlling a session owned by a different user requires the
+            // EnableRemoteControlOfOtherUsers permission.
+            if (controllingUserId.IsEmpty()
+                || session.UserId.IsEmpty()
+                || session.ContainsUser(controllingUserId))
+            {
+                return;
+            }
+
+            var controllingUser = _userManager.GetUserById(controllingUserId);
+            if (controllingUser is null
+                || !controllingUser.HasPermission(PermissionKind.EnableRemoteControlOfOtherUsers))
+            {
+                throw new SecurityException("The current user does not have permission to remote control other users.");
+            }
+        }
+
+        private void AssertCanAttachUser(SessionInfo controllingSession, Guid userId)
+        {
+            var controllingUserId = controllingSession.UserId;
+
+            // Playback reported by a session is also written to the user data of its additional users,
+            // so attaching anyone but the calling user requires administrative privileges.
+            if (controllingUserId.IsEmpty() || controllingUserId.Equals(userId))
+            {
+                return;
+            }
+
+            var controllingUser = _userManager.GetUserById(controllingUserId);
+            if (controllingUser is null
+                || !controllingUser.HasPermission(PermissionKind.IsAdministrator))
+            {
+                throw new SecurityException("The current user does not have permission to attach another user to a session.");
+            }
         }
 
         /// <summary>
@@ -1560,15 +1608,23 @@ namespace Emby.Server.Implementations.Session
         /// <summary>
         /// Adds the additional user.
         /// </summary>
+        /// <param name="controllingSessionId">The controlling session identifier.</param>
         /// <param name="sessionId">The session identifier.</param>
         /// <param name="userId">The user identifier.</param>
-        /// <exception cref="UnauthorizedAccessException">Cannot modify additional users without authenticating first.</exception>
+        /// <exception cref="SecurityException">The controlling user is not allowed to attach the user to the session.</exception>
         /// <exception cref="ArgumentException">The requested user is already the primary user of the session.</exception>
-        public void AddAdditionalUser(string sessionId, Guid userId)
+        public void AddAdditionalUser(string controllingSessionId, string sessionId, Guid userId)
         {
             CheckDisposed();
 
             var session = GetSession(sessionId);
+
+            if (!string.IsNullOrEmpty(controllingSessionId))
+            {
+                var controllingSession = GetSession(controllingSessionId);
+                AssertCanControl(session, controllingSession);
+                AssertCanAttachUser(controllingSession, userId);
+            }
 
             if (session.UserId.Equals(userId))
             {
@@ -1591,15 +1647,21 @@ namespace Emby.Server.Implementations.Session
         /// <summary>
         /// Removes the additional user.
         /// </summary>
+        /// <param name="controllingSessionId">The controlling session identifier.</param>
         /// <param name="sessionId">The session identifier.</param>
         /// <param name="userId">The user identifier.</param>
-        /// <exception cref="UnauthorizedAccessException">Cannot modify additional users without authenticating first.</exception>
+        /// <exception cref="SecurityException">The controlling user is not allowed to control the session.</exception>
         /// <exception cref="ArgumentException">The requested user is already the primary user of the session.</exception>
-        public void RemoveAdditionalUser(string sessionId, Guid userId)
+        public void RemoveAdditionalUser(string controllingSessionId, string sessionId, Guid userId)
         {
             CheckDisposed();
 
             var session = GetSession(sessionId);
+
+            if (!string.IsNullOrEmpty(controllingSessionId))
+            {
+                AssertCanControl(session, GetSession(controllingSessionId));
+            }
 
             if (session.UserId.Equals(userId))
             {
@@ -1646,14 +1708,7 @@ namespace Emby.Server.Implementations.Session
             ArgumentException.ThrowIfNullOrEmpty(request.DeviceName);
             ArgumentException.ThrowIfNullOrEmpty(request.AppVersion);
 
-            User user = null;
-            if (!request.UserId.IsEmpty())
-            {
-                user = _userManager.GetUserById(request.UserId);
-            }
-
-            user ??= _userManager.GetUserByName(request.Username);
-
+            User user;
             if (enforcePassword)
             {
                 user = await _userManager.AuthenticateUser(
@@ -1661,6 +1716,11 @@ namespace Emby.Server.Implementations.Session
                     request.Password,
                     request.RemoteEndPoint,
                     true).ConfigureAwait(false);
+            }
+            else
+            {
+                user = request.UserId.IsEmpty() ? null : _userManager.GetUserById(request.UserId);
+                user ??= _userManager.GetUserByName(request.Username);
             }
 
             if (user is null)
@@ -1761,7 +1821,7 @@ namespace Emby.Server.Implementations.Session
         {
             CheckDisposed();
 
-            _logger.LogInformation("Logging out access token {0}", device.AccessToken);
+            _logger.LogInformation("Logging out session");
 
             await _deviceManager.DeleteDevice(device).ConfigureAwait(false);
 
@@ -1919,6 +1979,15 @@ namespace Emby.Server.Implementations.Session
         /// <inheritdoc />
         public void ReportTranscodingInfo(string deviceId, TranscodingInfo info)
         {
+            if (info is null)
+            {
+                _transcodeProgressHealth.Clear(deviceId);
+            }
+            else
+            {
+                _transcodeProgressHealth.Report(deviceId, info.HasOutputProgress, DateTime.UtcNow);
+            }
+
             var session = Sessions.FirstOrDefault(i =>
                 string.Equals(i.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
 
@@ -1933,6 +2002,10 @@ namespace Emby.Server.Implementations.Session
         {
             ReportTranscodingInfo(deviceId, null);
         }
+
+        /// <inheritdoc />
+        public bool HasTranscodeAtZeroProgressSince(DateTime thresholdUtc)
+            => _transcodeProgressHealth.HasZeroProgressSince(thresholdUtc);
 
         /// <inheritdoc />
         public SessionInfo GetSession(string deviceId, string client, string version)

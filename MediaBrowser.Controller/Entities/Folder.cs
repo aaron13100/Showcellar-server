@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-08-30, 2026-09-04, 2026-09-09, 2026-09-19, 2026-09-20, 2026-09-26, 2026-10-14, 2026-10-31, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-15, 2026-12-14, 2026-12-23.
 #nullable disable
 
 #pragma warning disable CA1002, CA1721, CA1819, CS1591
@@ -300,7 +301,14 @@ namespace MediaBrowser.Controller.Entities
             var dictionary = new Dictionary<Guid, BaseItem>();
 
             Children = null; // invalidate cached children.
-            var childrenList = Children.ToList();
+
+            // Listings hide a version the user merged into another item, so Children omits it.
+            // Validation must still know it, or it resolves the file as new and that fresh
+            // save erases the link to the primary.
+            var mergedVersions = GetStoredChildren(includeOwnedItems: true)
+                .OfType<Video>()
+                .Where(video => video.PrimaryVersionId.HasValue && video.OwnerId.IsEmpty());
+            var childrenList = Children.Concat(mergedVersions).ToList();
 
             foreach (var child in childrenList)
             {
@@ -364,10 +372,10 @@ namespace MediaBrowser.Controller.Entities
                 return true;
             }
 
-            // For top parents i.e. Library folders, skip the validation if it's empty or inaccessible
-            if (item.IsTopParent && !directoryService.IsAccessible(item.ContainingFolderPath))
+            // Skip the validation of anything whose library folder is empty or inaccessible
+            if (item.IsInUnreadableLibraryLocation(directoryService))
             {
-                Logger.LogWarning("Library folder {LibraryFolderPath} is inaccessible or empty, skipping", item.ContainingFolderPath);
+                Logger.LogWarning("Library folder of {Path} is inaccessible or empty, skipping", item.ContainingFolderPath);
                 return false;
             }
 
@@ -389,19 +397,23 @@ namespace MediaBrowser.Controller.Entities
 
             if (IsFileProtocol)
             {
-                IEnumerable<BaseItem> nonCachedChildren = [];
+                IEnumerable<BaseItem> nonCachedChildren;
 
                 try
                 {
-                    nonCachedChildren = GetNonCachedChildren(directoryService);
+                    // Finish enumeration before mutating the library. An I/O failure, including
+                    // one partway through a lazy enumeration, must not look like removed files.
+                    nonCachedChildren = GetNonCachedChildren(directoryService).ToArray();
                 }
                 catch (IOException ex)
                 {
                     Logger.LogError(ex, "Error retrieving children from file system");
+                    return;
                 }
                 catch (SecurityException ex)
                 {
                     Logger.LogError(ex, "Error retrieving children from file system");
+                    return;
                 }
                 catch (Exception ex)
                 {
@@ -437,6 +449,59 @@ namespace MediaBrowser.Controller.Entities
 
                 foreach (var child in nonCachedChildren)
                 {
+                    if (child is Video && !string.IsNullOrEmpty(child.Path) && (child.GetType() == typeof(MediaBrowser.Controller.Entities.Movies.Movie)
+                        || child.GetType() == typeof(Episode) || child.GetType() == typeof(MusicVideo)))
+                    {
+                        var genericId = LibraryManager.GetNewItemId(child.Path, typeof(Video));
+                        if (currentChildren.TryGetValue(genericId, out var generic) && generic.GetType() == typeof(Video)
+                            && !generic.ExtraType.HasValue && (generic.OwnerId.IsEmpty() || ((Video)generic).PrimaryVersionId.HasValue))
+                        {
+                            var oldPath = generic.Path;
+                            var refined = await LibraryManager.RefineVideoKindAsync((Video)generic, child.GetType(), cancellationToken, child.Path).ConfigureAwait(false);
+                            currentChildren[refined.Id] = refined;
+                            currentChildrenByPath.Remove(oldPath);
+                            currentChildrenByPath[refined.Path] = refined;
+                            // A second existing record for the same file can
+                            // remain its primary. Keep the former generic ID
+                            // as an owned version so its user data survives.
+                            child.Id = LibraryManager.GetNewItemId(child.Path, child.GetType());
+                            if (!child.Id.Equals(refined.Id))
+                            {
+                                validChildren.Add(refined);
+                            }
+                        }
+                    }
+
+                    if (!currentChildren.ContainsKey(child.Id) && !string.IsNullOrEmpty(child.Path)
+                        && currentChildrenByPath.ContainsKey(child.Path))
+                    {
+                        var pathComparison = ConfigurationManager.Configuration.EnableCaseSensitiveItemIds
+                            ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                        var sameRecord = currentChildren.Values.Where(existing => existing.GetType() == child.GetType()
+                            && string.Equals(existing.Path, child.Path, pathComparison)).ToArray();
+                        if (sameRecord.Length == 1)
+                        {
+                            // A guarded rename updates the existing record's path.
+                            // Its persisted ID remains authoritative even though a
+                            // fresh filesystem resolve calculates another path ID.
+                            child.Id = sameRecord[0].Id;
+                        }
+                        else if (sameRecord.Length > 1)
+                        {
+                            Logger.LogWarning(
+                                "Several stored {ItemType} items use {Path}; retaining their metadata until the duplicate is resolved",
+                                child.GetType().Name,
+                                child.Path);
+                            foreach (var duplicate in sameRecord)
+                            {
+                                validChildren.Add(duplicate);
+                                accessibleChildren.Add(duplicate);
+                            }
+
+                            continue;
+                        }
+                    }
+
                     if (!IsLibraryFolderAccessible(directoryService, child, allowRemoveRoot))
                     {
                         // Preserve inaccessible items so they aren't treated as removed.
@@ -451,17 +516,26 @@ namespace MediaBrowser.Controller.Entities
                     if (currentChildren.TryGetValue(child.Id, out BaseItem currentChild))
                     {
                         validChildren.Add(currentChild);
-                        accessibleChildren.Add(currentChild);
 
-                        if (currentChild.UpdateFromResolvedItem(child) > ItemUpdateType.None)
+                        var updateType = currentChild.UpdateFromResolvedItem(child);
+                        if (!string.Equals(currentChild.Path, child.Path, StringComparison.Ordinal))
                         {
-                            await currentChild.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, cancellationToken).ConfigureAwait(false);
+                            currentChild.Path = child.Path;
+                            updateType |= ItemUpdateType.MetadataImport;
+                        }
+
+                        if (updateType > ItemUpdateType.None)
+                        {
+                            await currentChild.UpdateToRepositoryAsync(
+                                ItemUpdateType.MetadataImport,
+                                cancellationToken).ConfigureAwait(false);
                         }
                         else
                         {
-                            // metadata is up-to-date; make sure DB has correct images dimensions and hash
                             await LibraryManager.UpdateImagesAsync(currentChild).ConfigureAwait(false);
                         }
+
+                        accessibleChildren.Add(currentChild);
 
                         continue;
                     }
@@ -480,7 +554,11 @@ namespace MediaBrowser.Controller.Entities
                         currentChildren.Remove(staleItem.Id);
                         currentChildrenByPath.Remove(child.Path);
                         staleItem.SetParent(null);
-                        LibraryManager.DeleteItem(staleItem, new DeleteOptions { DeleteFileLocation = false }, this, false);
+                        LibraryManager.DeleteItem(
+                            staleItem,
+                            new DeleteOptions { DeleteFileLocation = false },
+                            this,
+                            false);
                         actuallyRemoved.Add(staleItem);
                     }
 
@@ -553,10 +631,13 @@ namespace MediaBrowser.Controller.Entities
                         if (item.IsFileProtocol)
                         {
                             Logger.LogDebug("Removed item: {Path}", item.Path);
-
                             actuallyRemoved.Add(item);
                             item.SetParent(null);
-                            LibraryManager.DeleteItem(item, new DeleteOptions { DeleteFileLocation = false }, this, false);
+                            LibraryManager.DeleteItem(
+                                item,
+                                new DeleteOptions { DeleteFileLocation = false },
+                                this,
+                                false);
                         }
                     }
                 }
@@ -576,33 +657,36 @@ namespace MediaBrowser.Controller.Entities
                         oldPrimary.Id,
                         newPrimary.Name,
                         newPrimary.Id);
-
-                    // Reroute collection/playlist references from old primary to new primary
-                    await LibraryManager.RerouteLinkedChildReferencesAsync(oldPrimary.Id, newPrimary.Id).ConfigureAwait(false);
-
-                    // Transfer alternates from old primary to new primary
+                    await LibraryManager.RerouteLinkedChildReferencesAsync(
+                        oldPrimary.Id,
+                        newPrimary.Id).ConfigureAwait(false);
                     var localAlternateIds = LibraryManager.GetLocalAlternateVersionIds(oldPrimary).ToHashSet();
                     var allAlternateIds = localAlternateIds
                         .Concat(LibraryManager.GetLinkedAlternateVersions(oldPrimary).Select(v => v.Id))
                         .Distinct()
                         .ToList();
-
                     foreach (var altId in allAlternateIds)
                     {
-                        if (LibraryManager.GetItemById(altId) is Video altVideo && !altVideo.Id.Equals(newPrimary.Id))
+                        if (LibraryManager.GetItemById(altId) is Video altVideo
+                            && !altVideo.Id.Equals(newPrimary.Id))
                         {
                             altVideo.SetPrimaryVersionId(newPrimary.Id);
-                            altVideo.OwnerId = localAlternateIds.Contains(altVideo.Id) ? newPrimary.Id : Guid.Empty;
-                            await altVideo.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+                            altVideo.OwnerId = localAlternateIds.Contains(altVideo.Id)
+                                ? newPrimary.Id
+                                : Guid.Empty;
+                            await altVideo.UpdateToRepositoryAsync(
+                                ItemUpdateType.MetadataEdit,
+                                cancellationToken).ConfigureAwait(false);
                         }
                     }
 
-                    // Clear alternate arrays so DeleteItem won't trigger promotion
                     oldPrimary.LocalAlternateVersions = [];
                     oldPrimary.LinkedAlternateVersions = [];
-
-                    // Safe to delete now — no promotion will happen
-                    LibraryManager.DeleteItem(oldPrimary, new DeleteOptions { DeleteFileLocation = false }, this, false);
+                    LibraryManager.DeleteItem(
+                        oldPrimary,
+                        new DeleteOptions { DeleteFileLocation = false },
+                        this,
+                        false);
                 }
 
                 // Demote old primaries that are now alternate versions of newly created primaries.
@@ -636,34 +720,33 @@ namespace MediaBrowser.Controller.Entities
                         oldPrimary.Id,
                         newPrimary.Name,
                         newPrimary.Id);
-
-                    // First: update old primary's alternate items to point to new primary.
-                    // Order matters — update alternates FIRST so they don't get orphan-deleted
-                    // when old primary's arrays are cleared.
                     var oldAlternateIds = LibraryManager.GetLocalAlternateVersionIds(oldPrimary)
                         .Concat(LibraryManager.GetLinkedAlternateVersions(oldPrimary).Select(v => v.Id))
                         .Distinct()
                         .ToList();
-
                     foreach (var altId in oldAlternateIds)
                     {
-                        if (LibraryManager.GetItemById(altId) is Video altVideo && !altVideo.Id.Equals(newPrimary.Id))
+                        if (LibraryManager.GetItemById(altId) is Video altVideo
+                            && !altVideo.Id.Equals(newPrimary.Id))
                         {
                             altVideo.SetPrimaryVersionId(newPrimary.Id);
                             altVideo.OwnerId = newPrimary.Id;
-                            await altVideo.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+                            await altVideo.UpdateToRepositoryAsync(
+                                ItemUpdateType.MetadataEdit,
+                                cancellationToken).ConfigureAwait(false);
                         }
                     }
 
-                    // Then: demote old primary — clear its arrays and set it as alternate of new primary
                     oldPrimary.LocalAlternateVersions = [];
                     oldPrimary.LinkedAlternateVersions = [];
                     oldPrimary.SetPrimaryVersionId(newPrimary.Id);
                     oldPrimary.OwnerId = newPrimary.Id;
-                    await oldPrimary.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
-
-                    // Re-route playlist/collection references from old primary to new primary
-                    await LibraryManager.RerouteLinkedChildReferencesAsync(oldPrimary.Id, newPrimary.Id).ConfigureAwait(false);
+                    await oldPrimary.UpdateToRepositoryAsync(
+                        ItemUpdateType.MetadataEdit,
+                        cancellationToken).ConfigureAwait(false);
+                    await LibraryManager.RerouteLinkedChildReferencesAsync(
+                        oldPrimary.Id,
+                        newPrimary.Id).ConfigureAwait(false);
                 }
 
                 // After removing items, reattach any detached user data to remaining children
@@ -751,7 +834,12 @@ namespace MediaBrowser.Controller.Entities
                         validChildren = Children.ToList();
                     }
 
-                    await RefreshMetadataRecursive(accessibleChildren, refreshOptions, recursive, innerProgress, cancellationToken).ConfigureAwait(false);
+                    await RefreshMetadataRecursive(
+                        accessibleChildren,
+                        refreshOptions,
+                        recursive,
+                        innerProgress,
+                        cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -759,7 +847,15 @@ namespace MediaBrowser.Controller.Entities
         private async Task RefreshMetadataRecursive(IList<BaseItem> children, MetadataRefreshOptions refreshOptions, bool recursive, IProgress<double> progress, CancellationToken cancellationToken)
         {
             await RunTasks(
-                (baseItem, innerProgress) => RefreshChildMetadata(baseItem, refreshOptions, recursive && baseItem.IsFolder, innerProgress, cancellationToken),
+                async (baseItem, innerProgress) =>
+                {
+                    await RefreshChildMetadata(
+                        baseItem,
+                        refreshOptions,
+                        recursive && baseItem.IsFolder,
+                        innerProgress,
+                        cancellationToken).ConfigureAwait(false);
+                },
                 children,
                 progress,
                 cancellationToken).ConfigureAwait(false);
@@ -852,12 +948,31 @@ namespace MediaBrowser.Controller.Entities
         /// <returns>IEnumerable{BaseItem}.</returns>
         protected IReadOnlyList<BaseItem> GetCachedChildren()
         {
-            return ItemRepository.GetItemList(new InternalItemsQuery
+            return GetStoredChildren(includeOwnedItems: false);
+        }
+
+        private BaseItem[] GetStoredChildren(bool includeOwnedItems)
+        {
+            var loaded = ItemRepository.GetItemList(new InternalItemsQuery
             {
                 Parent = this,
                 GroupByPresentationUniqueKey = false,
+                IncludeOwnedItems = includeOwnedItems,
                 DtoOptions = new DtoOptions(true)
             });
+
+            // The repository returns fresh copies. Validation mutates and saves these children
+            // while API writers edit the registered instance of the same item, so the registered
+            // instance stands in for its copy; otherwise whichever save lands last silently
+            // discards the other writer's changes (a scan once deleted a collection member the
+            // API had just added).
+            var children = new BaseItem[loaded.Count];
+            for (var i = 0; i < loaded.Count; i++)
+            {
+                children[i] = LibraryManager.GetRegisteredItem(loaded[i].Id) ?? loaded[i];
+            }
+
+            return children;
         }
 
         public virtual int GetChildCount(User user)

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-26, 2026-08-03, 2026-09-06, 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-08, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-14, 2026-12-20, 2026-12-23, 2026-12-24.
 using System;
 using System.Globalization;
 using System.IO;
@@ -18,9 +19,14 @@ using Jellyfin.Networking.HappyEyeballs;
 using Jellyfin.Server.Extensions;
 using Jellyfin.Server.HealthChecks;
 using Jellyfin.Server.Implementations.Extensions;
+using Jellyfin.Server.Implementations.Health;
+using Jellyfin.Server.Implementations.Users;
+using MediaBrowser.Common.Extensions;
 using MediaBrowser.Common.Net;
 using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.Extensions;
+using MediaBrowser.Controller.Health;
+using MediaBrowser.MediaEncoding.Subtitles;
 using MediaBrowser.XbmcMetadata;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -126,6 +132,8 @@ namespace Jellyfin.Server
 
             services.AddHealthChecks()
                 .AddCheck<DbContextFactoryHealthCheck<JellyfinDbContext>>(nameof(JellyfinDbContext));
+            services.AddSingleton<IDeepHealthProbe, SystemDeepHealthProbe>();
+            services.AddSingleton<IDeepHealthService, DeepHealthService>();
 
             services.AddHlsPlaylistGenerator();
             services.AddLiveTvServices();
@@ -155,6 +163,8 @@ namespace Jellyfin.Server
             services.AddHostedService<LibraryChangedNotifier>();
             services.AddHostedService<UserDataChangeNotifier>();
             services.AddHostedService<RecordingNotifier>();
+            services.AddHostedService<DeviceAccessHost>();
+            services.AddHostedService<ImportSubtitlePrecomputeService>();
         }
 
         /// <summary>
@@ -186,6 +196,14 @@ namespace Jellyfin.Server
 
                 mainApp.UseWebSockets();
 
+                // External-cookie session transport: after UseWebSockets
+                // (upgrade features available) and BEFORE authentication
+                // and handlers, so a cookie-authenticated request flows
+                // through the real authorization path with its
+                // server-side retained token, and every explicitly
+                // supplied credential keeps exact ordinary precedence.
+                mainApp.UseMiddleware<SlopTank.ExternalAuth.ExternalAuthCookieTransportMiddleware>();
+
                 mainApp.UseResponseCompression();
 
                 mainApp.UseCors();
@@ -194,7 +212,11 @@ namespace Jellyfin.Server
 
                 if (config.RequireHttps && _serverApplicationHost.ListenWithHttps)
                 {
-                    mainApp.UseHttpsRedirection();
+                    // The Mac launcher asks over plain HTTP whether its own server is ready. Over HTTPS it could not
+                    // verify the certificate, which names a domain and not a local address.
+                    mainApp.UseWhen(
+                        context => !(context.IsLocal() && (context.Request.Path == "/System/Info/Public" || context.Request.Path == "/Users/Public")),
+                        redirected => redirected.UseHttpsRedirection());
                 }
 
                 if (appConfig.HostWebClient())
@@ -209,6 +231,8 @@ namespace Jellyfin.Server
                         FileProvider = new PhysicalFileProvider(_serverConfigurationManager.ApplicationPaths.WebPath),
                         RequestPath = "/web"
                     });
+                    mainApp.UseMiddleware<HostedWebClientIndexMiddleware>(
+                        _serverConfigurationManager.ApplicationPaths.WebPath);
                     mainApp.UseStaticFiles(new StaticFileOptions
                     {
                         FileProvider = new PhysicalFileProvider(_serverConfigurationManager.ApplicationPaths.WebPath),
@@ -216,9 +240,19 @@ namespace Jellyfin.Server
                         ContentTypeProvider = extensionProvider,
                         OnPrepareResponse = (context) =>
                         {
-                            if (Path.GetFileName(context.File.Name).Equals("index.html", StringComparison.Ordinal))
+                            // Every asset gets an explicit policy. Sending no
+                            // Cache-Control at all left the 30 entry scripts
+                            // revalidating on every navigation, which on a phone
+                            // is 30 round trips before the app can start.
+                            context.Context.Response.Headers.CacheControl = new StringValues(
+                                WebClientCachePolicy.Resolve(
+                                    Path.GetFileName(context.File.Name),
+                                    context.Context.Request.QueryString.Value));
+
+                            if (Path.GetFileName(context.File.Name).Equals("serviceworker.js", StringComparison.Ordinal))
                             {
-                                context.Context.Response.Headers.CacheControl = new StringValues("no-cache");
+                                context.Context.Response.Headers["Service-Worker-Allowed"] =
+                                    string.Concat(context.Context.Request.PathBase.Value?.TrimEnd('/'), "/");
                             }
                         }
                     });
@@ -253,6 +287,12 @@ namespace Jellyfin.Server
 
                     endpoints.MapHealthChecks("/health");
                 });
+
+                if (appConfig.HostWebClient())
+                {
+                    mainApp.UseMiddleware<HostedWebClientFallbackMiddleware>(
+                        _serverConfigurationManager.ApplicationPaths.WebPath);
+                }
             });
         }
     }

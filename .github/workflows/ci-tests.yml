@@ -1,3 +1,4 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
 name: Public CI
 on:
   push:
@@ -20,24 +21,30 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify NuGet package publication stays disabled
+        run: python3 scripts/check-package-publication.py
+
+      - name: Verify public product identity
+        run: python3 scripts/check-product-identity.py
+
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: ${{ env.SDK_VERSION }}
 
       - name: Restore product dependencies
-        run: dotnet restore Jellyfin.Server/Jellyfin.Server.csproj
+        run: dotnet restore Jellyfin.Server/SlopTank.Server.csproj
 
       - name: Verify formatting
-        run: dotnet format Jellyfin.sln --verify-no-changes --no-restore --verbosity minimal
+        run: dotnet format SlopTank.sln --verify-no-changes --no-restore --verbosity minimal
 
       - name: Build and type-check product
-        run: dotnet build Jellyfin.Server/Jellyfin.Server.csproj --configuration Release --no-restore
+        run: dotnet build Jellyfin.Server/SlopTank.Server.csproj --configuration Release --no-restore
 
       - name: Smoke test the public CLI
         shell: bash
         run: |
           set +e
-          help_output="$(dotnet run --project Jellyfin.Server/Jellyfin.Server.csproj --configuration Release --no-build -- --help 2>&1)"
+          help_output="$(dotnet run --project Jellyfin.Server/SlopTank.Server.csproj --configuration Release --no-build -- --help 2>&1)"
           help_status=$?
           set -e
           printf '%s\n' "$help_output"

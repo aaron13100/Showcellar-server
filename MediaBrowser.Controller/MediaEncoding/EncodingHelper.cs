@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -1236,6 +1237,41 @@ namespace MediaBrowser.Controller.MediaEncoding
         }
 
         /// <summary>
+        /// Escapes content placed between double quotes in ProcessStartInfo.Arguments.
+        /// </summary>
+        /// <param name="value">The unquoted argument content.</param>
+        /// <returns>The escaped content, without surrounding quotes.</returns>
+        /// <remarks>
+        /// Follows the .NET runtime's MIT-licensed PasteArguments parsing rules:
+        /// https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Private.CoreLib/src/System/PasteArguments.cs.
+        /// </remarks>
+        public static string EscapeQuotedArgument(string value)
+        {
+            if (value is null)
+            {
+                return null;
+            }
+
+            var result = new StringBuilder(value.Length);
+            var backslashes = 0;
+            foreach (var character in value)
+            {
+                if (character == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+
+                result.Append('\\', character == '"' ? (backslashes * 2) + 1 : backslashes);
+                result.Append(character);
+                backslashes = 0;
+            }
+
+            result.Append('\\', backslashes * 2);
+            return result.ToString();
+        }
+
+        /// <summary>
         /// Gets the input argument.
         /// </summary>
         /// <param name="state">Encoding state.</param>
@@ -1267,7 +1303,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                 }
 
                 arg.Append(" -f concat -safe 0 -i \"")
-                    .Append(concatFilePath)
+                    .Append(EscapeQuotedArgument(concatFilePath))
                     .Append("\" ");
             }
             else
@@ -1318,7 +1354,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     arg.Append(canvasArgs);
                 }
 
-                arg.Append(" -i file:\"").Append(subtitlePath).Append('\"');
+                arg.Append(" -i file:\"").Append(EscapeQuotedArgument(subtitlePath)).Append('\"');
             }
 
             if (state.AudioStream is not null && state.AudioStream.IsExternal)
@@ -1330,7 +1366,7 @@ namespace MediaBrowser.Controller.MediaEncoding
                     arg.Append(' ').Append(seekAudioParam);
                 }
 
-                arg.Append(" -i \"").Append(state.AudioStream.Path).Append('"');
+                arg.Append(" -i \"").Append(EscapeQuotedArgument(state.AudioStream.Path)).Append('"');
             }
 
             // Disable auto inserted SW scaler for HW decoders in case of changed resolution.
@@ -7326,6 +7362,16 @@ namespace MediaBrowser.Controller.MediaEncoding
 
             inputModifier += " " + GetFastSeekCommandLineParameter(state, encodingOptions, segmentContainer);
             inputModifier = inputModifier.Trim();
+
+            // For HLS with copied video, input seeking starts video at the preceding keyframe.
+            // Keep accurate-seek audio preroll too, so transcoded audio shares that timeline.
+            if (state.IsVideoRequest
+                && state.TranscodingType is TranscodingJobType.Hls
+                && IsCopyCodec(state.OutputVideoCodec)
+                && (state.BaseRequest.StartTimeTicks ?? 0) > 0)
+            {
+                inputModifier = "-noaccurate_seek " + inputModifier;
+            }
 
             if (state.InputProtocol == MediaProtocol.Rtsp)
             {

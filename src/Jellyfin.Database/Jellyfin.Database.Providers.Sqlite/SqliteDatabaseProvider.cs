@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-24, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-05.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -24,6 +25,7 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
     private const string BackupFolderName = "SQLiteBackups";
     private readonly IApplicationPaths _applicationPaths;
     private readonly ILogger<SqliteDatabaseProvider> _logger;
+    private string? _databasePath;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SqliteDatabaseProvider"/> class.
@@ -38,6 +40,46 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
 
     /// <inheritdoc/>
     public IDbContextFactory<JellyfinDbContext>? DbContextFactory { get; set; }
+
+    /// <summary>
+    /// Clears a migration lock left by an interrupted server, before any startup migrations run.
+    /// </summary>
+    /// <remarks>The caller must exclusively own the data directory for the server's entire lifetime.</remarks>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the recovery.</returns>
+    public async Task ClearAbandonedMigrationLockAsync(CancellationToken cancellationToken)
+    {
+        var databasePath = GetDatabasePath();
+        if (!File.Exists(databasePath))
+        {
+            return;
+        }
+
+        // ReadWrite refuses to create a database. A fresh profile is initialized by the normal migration service.
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString();
+        var connection = new SqliteConnection(connectionString);
+        await using var connectionLifetime = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var command = connection.CreateCommand();
+        await using var commandLifetime = command.ConfigureAwait(false);
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsLock';";
+        if (Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture) == 0)
+        {
+            return;
+        }
+
+        command.CommandText = "DELETE FROM \"__EFMigrationsLock\";";
+        var removed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (removed > 0)
+        {
+            _logger.LogWarning("Cleared {LockCount} abandoned EF migration lock(s) from {DatabasePath} while exclusively owning the server data directory", removed, databasePath);
+        }
+    }
 
     /// <inheritdoc/>
     public void Initialise(DbContextOptionsBuilder options, DatabaseConfigurationOptions databaseConfiguration)
@@ -68,6 +110,8 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
             DefaultTimeout = GetOption(customOptions, "command-timeout", int.Parse, () => 60)
         };
 
+        _databasePath = Path.GetFullPath(sqliteConnectionBuilder.DataSource!);
+
         var connectionString = sqliteConnectionBuilder.ToString();
 
         // Log SQLite connection parameters
@@ -81,14 +125,16 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
             .ConfigureWarnings(warnings =>
                 warnings.Ignore(RelationalEventId.NonTransactionalMigrationOperationWarning)
                     .Ignore(RelationalEventId.MultipleCollectionIncludeWarning))
-            .AddInterceptors(new PragmaConnectionInterceptor(
-                _logger,
-                GetOption<int?>(customOptions, "cacheSize", e => int.Parse(e, CultureInfo.InvariantCulture)),
-                GetOption(customOptions, "lockingmode", e => e, () => "NORMAL")!,
-                GetOption(customOptions, "journalsizelimit", int.Parse, () => 134_217_728),
-                GetOption(customOptions, "tempstoremode", int.Parse, () => 2),
-                GetOption(customOptions, "syncmode", int.Parse, () => 1),
-                customOptions?.Where(e => e.Key.StartsWith("#PRAGMA:", StringComparison.OrdinalIgnoreCase)).ToDictionary(e => e.Key["#PRAGMA:".Length..], e => e.Value) ?? []));
+            .AddInterceptors(
+                new PragmaConnectionInterceptor(
+                    _logger,
+                    GetOption<int?>(customOptions, "cacheSize", e => int.Parse(e, CultureInfo.InvariantCulture)),
+                    GetOption(customOptions, "lockingmode", e => e, () => "NORMAL")!,
+                    GetOption(customOptions, "journalsizelimit", int.Parse, () => 134_217_728),
+                    GetOption(customOptions, "tempstoremode", int.Parse, () => 2),
+                    GetOption(customOptions, "syncmode", int.Parse, () => 1),
+                    customOptions?.Where(e => e.Key.StartsWith("#PRAGMA:", StringComparison.OrdinalIgnoreCase)).ToDictionary(e => e.Key["#PRAGMA:".Length..], e => e.Value) ?? []),
+                new SqlitePooledHandleGuardInterceptor(_logger));
 
         var enableSensitiveDataLogging = GetOption(customOptions, "EnableSensitiveDataLogging", e => e.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase), () => false);
         if (enableSensitiveDataLogging)
@@ -104,11 +150,13 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
         var context = await DbContextFactory!.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         await using (context.ConfigureAwait(false))
         {
+            // VACUUM is deliberately not run: it rewrites the whole file under the exclusive write lock, which took
+            // 8 to 36 minutes on busy nights while every other write waited out the 60 second busy timeout and
+            // failed with "database is locked". Freed pages are reused by later writes; the file just stops shrinking.
             await context.Database.ExecuteSqlRawAsync("PRAGMA wal_checkpoint(TRUNCATE)", cancellationToken).ConfigureAwait(false);
             await context.Database.ExecuteSqlRawAsync("PRAGMA optimize", cancellationToken).ConfigureAwait(false);
-            await context.Database.ExecuteSqlRawAsync("VACUUM", cancellationToken).ConfigureAwait(false);
             await context.Database.ExecuteSqlRawAsync("PRAGMA wal_checkpoint(TRUNCATE)", cancellationToken).ConfigureAwait(false);
-            _logger.LogInformation("jellyfin.db optimized successfully!");
+            _logger.LogInformation("jellyfin.db checkpointed and optimized successfully");
         }
     }
 
@@ -145,38 +193,41 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc />
     public Task<string> MigrationBackupFast(CancellationToken cancellationToken)
     {
-        var key = DateTime.UtcNow.ToString("yyyyMMddhhmmss", CultureInfo.InvariantCulture);
-        var path = Path.Combine(_applicationPaths.DataPath, "jellyfin.db");
-        var backupFile = Path.Combine(_applicationPaths.DataPath, BackupFolderName);
-        Directory.CreateDirectory(backupFile);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        backupFile = Path.Combine(backupFile, $"{key}_jellyfin.db");
-        File.Copy(path, backupFile);
+        var key = DateTime.UtcNow.ToString("yyyyMMddHHmmssfffffff", CultureInfo.InvariantCulture);
+        var path = GetDatabasePath();
+        var backupDirectory = GetBackupDirectory(path);
+        Directory.CreateDirectory(backupDirectory);
+
+        var backupFile = GetBackupPath(backupDirectory, key);
+        ValidatedSqliteFileTransfer.WriteSnapshot(path, backupFile, cancellationToken);
         return Task.FromResult(key);
     }
 
     /// <inheritdoc />
     public Task RestoreBackupFast(string key, CancellationToken cancellationToken)
     {
-        // ensure there are absolutely no dangling Sqlite connections.
-        SqliteConnection.ClearAllPools();
-        var path = Path.Combine(_applicationPaths.DataPath, "jellyfin.db");
-        var backupFile = Path.Combine(_applicationPaths.DataPath, BackupFolderName, $"{key}_jellyfin.db");
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var path = GetDatabasePath();
+        var backupFile = GetBackupPath(GetBackupDirectory(path), key);
 
         if (!File.Exists(backupFile))
         {
             _logger.LogCritical("Tried to restore a backup that does not exist: {Key}", key);
-            return Task.CompletedTask;
+            throw new FileNotFoundException("The SQLite migration backup does not exist.", backupFile);
         }
 
-        File.Copy(backupFile, path, true);
+        ValidatedSqliteFileTransfer.RestoreOver(backupFile, path, cancellationToken);
         return Task.CompletedTask;
     }
 
     /// <inheritdoc />
     public Task DeleteBackup(string key)
     {
-        var backupFile = Path.Combine(_applicationPaths.DataPath, BackupFolderName, $"{key}_jellyfin.db");
+        var path = GetDatabasePath();
+        var backupFile = GetBackupPath(GetBackupDirectory(path), key);
 
         if (!File.Exists(backupFile))
         {
@@ -187,6 +238,29 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
         File.Delete(backupFile);
         return Task.CompletedTask;
     }
+
+    private static string GetBackupDirectory(string databasePath)
+    {
+        var directory = Path.GetDirectoryName(databasePath)
+            ?? throw new InvalidOperationException("The SQLite database path has no parent directory.");
+        return Path.Combine(directory, BackupFolderName);
+    }
+
+    private static string GetBackupPath(string backupDirectory, string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)
+            || key.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || key.Contains(Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || key.Contains(Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("The SQLite backup key is not a valid file name.", nameof(key));
+        }
+
+        return Path.Combine(backupDirectory, $"{key}_jellyfin.db");
+    }
+
+    private string GetDatabasePath()
+        => _databasePath ?? Path.GetFullPath(Path.Combine(_applicationPaths.DataPath, "jellyfin.db"));
 
     /// <inheritdoc/>
     public async Task PurgeDatabase(JellyfinDbContext dbContext, IEnumerable<string>? tableNames)

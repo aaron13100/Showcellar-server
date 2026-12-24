@@ -1,9 +1,10 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-15.
 #pragma warning disable CS1591
 
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Model.MediaInfo;
 
 namespace MediaBrowser.MediaEncoding.Encoder
@@ -14,7 +15,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
         {
             if (protocol != MediaProtocol.File)
             {
-                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", inputFile);
+                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", NormalizePath(inputFile));
             }
 
             return GetFileInputArgument(inputFile, inputPrefix);
@@ -24,7 +25,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
         {
             if (protocol != MediaProtocol.File)
             {
-                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", inputFiles[0]);
+                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", NormalizePath(inputFiles[0]));
             }
 
             return GetConcatInputArgument(inputFiles, inputPrefix);
@@ -42,7 +43,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
             // If there's more than one we'll need to use the concat command
             if (inputFiles.Count > 1)
             {
-                var files = string.Join('|', inputFiles.Select(NormalizePath));
+                var files = NormalizePath(string.Join('|', inputFiles));
 
                 return string.Format(CultureInfo.InvariantCulture, "concat:\"{0}\"", files);
             }
@@ -61,10 +62,9 @@ namespace MediaBrowser.MediaEncoding.Encoder
         {
             if (path.Contains("://", StringComparison.Ordinal))
             {
-                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", path);
+                return string.Format(CultureInfo.InvariantCulture, "\"{0}\"", NormalizePath(path));
             }
 
-            // Quotes are valid path characters in linux and they need to be escaped here with a leading \
             path = NormalizePath(path);
 
             return string.Format(CultureInfo.InvariantCulture, "{1}:\"{0}\"", path, inputPrefix);
@@ -77,8 +77,7 @@ namespace MediaBrowser.MediaEncoding.Encoder
         /// <returns>System.String.</returns>
         public static string NormalizePath(string path)
         {
-            // Quotes are valid path characters in linux and they need to be escaped here with a leading \
-            return path.Replace("\"", "\\\"", StringComparison.Ordinal);
+            return EncodingHelper.EscapeQuotedArgument(path);
         }
     }
 }

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-30, 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-13, 2026-11-15, 2026-11-29, 2026-12-13, 2026-12-23.
 #pragma warning disable CS1591
 #pragma warning disable CA5394
 
@@ -32,11 +33,14 @@ using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.Audio;
 using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.LiveTv;
 using MediaBrowser.Controller.MediaEncoding;
+using MediaBrowser.Controller.Permalinks;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.PlaybackPreparation;
 using MediaBrowser.Controller.Playlists;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.Resolvers;
@@ -82,6 +86,7 @@ namespace Emby.Server.Implementations.Library
         private readonly IItemCountService _countService;
         private readonly ILinkedChildrenService _linkedChildrenService;
         private readonly IImageProcessor _imageProcessor;
+        private readonly IDirectoryService _directoryService;
         private readonly NamingOptions _namingOptions;
         private readonly IPeopleRepository _peopleRepository;
         private readonly ExtraResolver _extraResolver;
@@ -90,6 +95,8 @@ namespace Emby.Server.Implementations.Library
         private readonly DotIgnoreIgnoreRule _dotIgnoreIgnoreRule;
         private readonly IMediaStreamRepository _mediaStreamRepository;
         private readonly Lazy<IExternalDataManager> _externalDataManagerFactory;
+        private readonly Lazy<IPermalinkManager> _permalinkManager;
+        private readonly IPlaybackPreparationService _playbackPreparationService;
 
         /// <summary>
         /// The _root folder sync lock.
@@ -134,6 +141,8 @@ namespace Emby.Server.Implementations.Library
         /// <param name="dotIgnoreIgnoreRule">The .ignore rule handler.</param>
         /// <param name="mediaStreamRepository">The media stream repository.</param>
         /// <param name="externalDataManagerFactory">The external data manager (lazy, to break the DI cycle through ChapterManager).</param>
+        /// <param name="playbackPreparationService">The playback preparation admission service.</param>
+        /// <param name="permalinkManager">The portable metadata association service (lazy to avoid a library dependency cycle).</param>
         public LibraryManager(
             IServerApplicationHost appHost,
             ILoggerFactory loggerFactory,
@@ -158,7 +167,9 @@ namespace Emby.Server.Implementations.Library
             IPathManager pathManager,
             DotIgnoreIgnoreRule dotIgnoreIgnoreRule,
             IMediaStreamRepository mediaStreamRepository,
-            Lazy<IExternalDataManager> externalDataManagerFactory)
+            Lazy<IExternalDataManager> externalDataManagerFactory,
+            IPlaybackPreparationService playbackPreparationService,
+            Lazy<IPermalinkManager> permalinkManager)
         {
             _appHost = appHost;
             _logger = loggerFactory.CreateLogger<LibraryManager>();
@@ -177,6 +188,7 @@ namespace Emby.Server.Implementations.Library
             _countService = countService;
             _linkedChildrenService = linkedChildrenService;
             _imageProcessor = imageProcessor;
+            _directoryService = directoryService;
 
             _cache = new FastConcurrentLru<Guid, BaseItem>(_configurationManager.Configuration.CacheSize);
 
@@ -190,6 +202,8 @@ namespace Emby.Server.Implementations.Library
 
             _mediaStreamRepository = mediaStreamRepository;
             _externalDataManagerFactory = externalDataManagerFactory;
+            _playbackPreparationService = playbackPreparationService;
+            _permalinkManager = permalinkManager;
 
             RecordConfigurationValues(_configurationManager.Configuration);
         }
@@ -411,6 +425,11 @@ namespace Emby.Server.Implementations.Library
 
         public void DeleteItem(BaseItem item, DeleteOptions options, BaseItem parent, bool notifyParentItem)
         {
+            DeleteItemCore(item, options, parent, notifyParentItem);
+        }
+
+        private void DeleteItemCore(BaseItem item, DeleteOptions options, BaseItem parent, bool notifyParentItem)
+        {
             ArgumentNullException.ThrowIfNull(item);
 
             if (item.SourceType == SourceType.Channel)
@@ -461,12 +480,14 @@ namespace Emby.Server.Implementations.Library
                     .OfType<Video>()
                     .ToList();
 
-                // Partition alternates by whether their files still exist on disk
+                // A second record for the file being deleted is not a surviving version.
+                // Partition it with records whose physical file is already missing.
                 var alternateVersions = new List<Video>();
                 var missingAlternates = new List<Video>();
                 foreach (var alt in allAlternateVersions)
                 {
-                    if (!string.IsNullOrEmpty(alt.Path) && !_fileSystem.FileExists(alt.Path))
+                    if ((!string.IsNullOrEmpty(alt.Path) && !_fileSystem.FileExists(alt.Path) && !alt.IsInUnreadableLibraryLocation(_directoryService))
+                        || (options.DeleteFileLocation && string.Equals(alt.Path, video.Path, StringComparison.Ordinal)))
                     {
                         missingAlternates.Add(alt);
                     }
@@ -475,6 +496,11 @@ namespace Emby.Server.Implementations.Library
                         alternateVersions.Add(alt);
                     }
                 }
+
+                // A version on an offline drive survives, but must not be promoted ahead of one that can be played.
+                alternateVersions = alternateVersions
+                    .OrderByDescending(alt => string.IsNullOrEmpty(alt.Path) || _fileSystem.FileExists(alt.Path))
+                    .ToList();
 
                 // Delete alternates whose files no longer exist to avoid ghost items.
                 // Clear PrimaryVersionId first so DeleteItem doesn't try to update the primary being deleted.
@@ -488,7 +514,14 @@ namespace Emby.Server.Implementations.Library
                     missing.OwnerId = Guid.Empty;
                     missing.LocalAlternateVersions = [];
                     missing.LinkedAlternateVersions = [];
-                    DeleteItem(missing, new DeleteOptions { DeleteFileLocation = false }, false);
+                    DeleteItem(
+                        missing,
+                        new DeleteOptions
+                        {
+                            DeleteFileLocation = false,
+                            DeleteFromExternalProvider = options.DeleteFromExternalProvider
+                        },
+                        false);
                 }
 
                 if (alternateVersions.Count > 0)
@@ -508,8 +541,9 @@ namespace Emby.Server.Implementations.Library
                     newPrimary.LocalAlternateVersions = video.LocalAlternateVersions
                         .Where(p => !string.Equals(p, newPrimary.Path, StringComparison.OrdinalIgnoreCase))
                         .ToArray();
+                    var survivingIds = alternateVersions.Select(value => value.Id).ToHashSet();
                     newPrimary.LinkedAlternateVersions = video.LinkedAlternateVersions
-                        .Where(lc => !lc.ItemId.HasValue || !lc.ItemId.Value.Equals(newPrimary.Id))
+                        .Where(lc => !lc.ItemId.HasValue || (survivingIds.Contains(lc.ItemId.Value) && !lc.ItemId.Value.Equals(newPrimary.Id)))
                         .ToArray();
 
                     newPrimary.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).GetAwaiter().GetResult();
@@ -521,8 +555,10 @@ namespace Emby.Server.Implementations.Library
                     foreach (var alternate in alternateVersions.Skip(1))
                     {
                         alternate.SetPrimaryVersionId(newPrimary.Id);
-                        // Only set OwnerId for local alternates; linked alternates are independent items
-                        alternate.OwnerId = localAlternateIds.Contains(alternate.Id) ? newPrimary.Id : Guid.Empty;
+                        // Local versions and aliases for the same file remain owned;
+                        // linked versions in other files stay independent.
+                        alternate.OwnerId = localAlternateIds.Contains(alternate.Id) || string.Equals(alternate.Path, newPrimary.Path, StringComparison.Ordinal)
+                            ? newPrimary.Id : Guid.Empty;
                         alternate.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, CancellationToken.None).GetAwaiter().GetResult();
                     }
                 }
@@ -593,7 +629,7 @@ namespace Emby.Server.Implementations.Library
                 externalDataManager.DeleteExternalItemFiles(child);
             }
 
-            _persistenceService.DeleteItem([item.Id, .. children.Select(f => f.Id)]);
+            _persistenceService.DeleteItems(new LibraryItemRemoval([item.Id, .. children.Select(f => f.Id)], options.RemovalReason));
             _cache.TryRemove(item.Id, out _);
             foreach (var child in children)
             {
@@ -776,7 +812,170 @@ namespace Emby.Server.Implementations.Library
 
         public Guid GetNewItemId(string key, Type type)
         {
+            ArgumentException.ThrowIfNullOrEmpty(key);
+            ArgumentNullException.ThrowIfNull(type);
+            if (typeof(Video).IsAssignableFrom(type)
+                && (!Uri.TryCreate(key, UriKind.Absolute, out var uri) || uri.IsFile))
+            {
+                var stored = GetStoredMediaByPath(key, type);
+                if (stored.Length == 1)
+                {
+                    // A container/filename change updates the existing media
+                    // record. Its database ID wins over a newly calculated ID.
+                    return stored[0].Id;
+                }
+            }
+
             return GetNewItemIdInternal(key, type, false);
+        }
+
+        private Video[] GetStoredMediaByPath(string path, Type type)
+        {
+            var current = GetStoredMediaAtPath(path, type);
+            if (current.Length > 0 || !string.Equals(Path.GetExtension(path), ".mp4", StringComparison.OrdinalIgnoreCase))
+            {
+                return current;
+            }
+
+            // Recover the known container conversion without creating a new
+            // media record. A surviving MKV is a separate version, not a rename.
+            return GetStoredMediaAtPath(Path.ChangeExtension(path, ".mkv"), type)
+                .Where(video => MediaFileIsMissing(video.Path)).ToArray();
+        }
+
+        private static bool MediaFileIsMissing(string path)
+        {
+            try
+            {
+                _ = File.GetAttributes(path);
+                return false;
+            }
+            catch (FileNotFoundException)
+            {
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return true;
+            }
+        }
+
+        private Video[] GetStoredMediaAtPath(string path, Type type) => GetMediaFileRecords(path)
+            .Where(item => item.GetType() == type).ToArray();
+
+        /// <inheritdoc />
+        public IReadOnlyList<Video> GetMediaFileRecords(string path)
+        {
+            var records = _itemRepository.GetItemList(new InternalItemsQuery
+            {
+                Path = path,
+                Recursive = true,
+                IncludeOwnedItems = true,
+                GroupByPresentationUniqueKey = false,
+                EnableTotalRecordCount = false
+            }).OfType<Video>().ToDictionary(item => item.Id);
+            var roots = new Dictionary<Guid, Video>();
+            foreach (var record in records.Values)
+            {
+                var current = record;
+                var visited = new HashSet<Guid> { current.Id };
+                while (records.TryGetValue(current.PrimaryVersionId ?? (current.ExtraType.HasValue ? Guid.Empty : current.OwnerId), out var primary))
+                {
+                    if (!visited.Add(primary.Id))
+                    {
+                        throw new PermalinkException(
+                            PermalinkErrorKind.Conflict,
+                            "file-record-cycle",
+                            "The library's records for this filename contain a version cycle.",
+                            itemId: record.Id);
+                    }
+
+                    current = primary;
+                }
+
+                roots.TryAdd(current.Id, current);
+            }
+
+            return roots.Values.ToArray();
+        }
+
+        /// <inheritdoc />
+        public async Task<Video> RefineVideoKindAsync(Video item, Type targetType, CancellationToken cancellationToken, string? currentPath = null)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            currentPath ??= item.Path;
+            ArgumentException.ThrowIfNullOrEmpty(currentPath);
+            if (!string.Equals(currentPath, item.Path, StringComparison.Ordinal)
+                && (!string.Equals(Path.GetExtension(item.Path), ".mkv", StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(Path.ChangeExtension(item.Path, ".mp4"), currentPath, StringComparison.Ordinal)
+                    || !MediaFileIsMissing(item.Path)))
+            {
+                throw new PermalinkException(
+                    PermalinkErrorKind.Conflict,
+                    "media-location-changed",
+                    "Classification may only retain the filename or associate its completed MKV-to-MP4 conversion.",
+                    itemId: item.Id);
+            }
+
+            if (item.GetType() != typeof(Video))
+            {
+                if (item.GetType() == targetType)
+                {
+                    return item;
+                }
+
+                throw new PermalinkException(
+                    PermalinkErrorKind.Conflict,
+                    "media-classification-changed",
+                    "Only a generic video can be refined to a concrete video kind.",
+                    itemId: item.Id);
+            }
+
+            var existing = GetMediaFileRecords(currentPath).Where(value => !value.Id.Equals(item.Id) && !value.ExtraType.HasValue && value.GetType() == targetType).ToArray();
+            if (existing.Length > 1)
+            {
+                throw new PermalinkException(
+                    PermalinkErrorKind.Conflict,
+                    "library-path-ambiguous",
+                    "Several concrete media records already use this filename; resolve their metadata before refining another record.",
+                    itemId: item.Id);
+            }
+
+            await _persistenceService.RefineVideoKindAsync(item, targetType, currentPath, cancellationToken, existing.FirstOrDefault()?.Id).ConfigureAwait(false);
+            _cache.TryRemove(item.Id, out _);
+            var refined = RetrieveItem(item.Id) as Video
+                ?? throw new InvalidOperationException("The refined media record could not be loaded.");
+            RegisterItem(refined);
+            if (existing.Length == 1)
+            {
+                // Keep both record IDs and their user data. The existing
+                // concrete record is the normal primary for this file.
+                var primary = existing[0];
+                refined.SetPrimaryVersionId(primary.Id);
+                refined.OwnerId = primary.Id;
+                await UpdateItemAsync(refined, refined.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+                if (!primary.LinkedAlternateVersions.Any(link => link.ItemId.HasValue && link.ItemId.Value.Equals(refined.Id)))
+                {
+                    primary.LinkedAlternateVersions =
+                    [
+                        .. primary.LinkedAlternateVersions,
+                        new MediaBrowser.Controller.Entities.LinkedChild
+                        {
+                            ItemId = refined.Id,
+                            Type = MediaBrowser.Controller.Entities.LinkedChildType.LinkedAlternateVersion
+                        }
+                    ];
+                    await UpdateItemAsync(primary, primary.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+                }
+
+                UpsertLinkedChild(primary.Id, refined.Id, MediaBrowser.Controller.Entities.LinkedChildType.LinkedAlternateVersion);
+            }
+            else
+            {
+                await UpdateItemAsync(refined, refined.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+            }
+
+            return refined;
         }
 
         private Guid GetNewItemIdInternal(string key, Type type, bool forceCaseInsensitive)
@@ -849,23 +1048,28 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public Video? ResolveAlternateVersion(string path, Type expectedVideoType, Folder? parent, CollectionType? collectionType)
         {
-            // Clean up any existing item saved with wrong type (e.g. Video instead of Movie).
-            // This happens when items were previously resolved without proper type context
-            // in mixed-content libraries where collectionType is null.
-            var expectedId = GetNewItemId(path, expectedVideoType);
+            if (GetStoredMediaByPath(path, expectedVideoType).Length > 1)
+            {
+                throw new PermalinkException(
+                    PermalinkErrorKind.Conflict,
+                    "library-path-ambiguous",
+                    $"Several library records of type '{expectedVideoType.Name}' use '{path}'; resolve the duplicate before adding a version.");
+            }
+
+            // Refine existing records in place instead of deleting metadata,
+            // user data and issued links before creating a different record.
             if (expectedVideoType != typeof(Video))
             {
                 var wrongTypeId = GetNewItemId(path, typeof(Video));
-                if (!wrongTypeId.Equals(expectedId) && GetItemById(wrongTypeId) is Video wrongTypeItem)
+                if (GetItemById(wrongTypeId) is Video wrongTypeItem && wrongTypeItem.GetType() == typeof(Video))
                 {
-                    _logger.LogInformation(
-                        "Removing alternate version with wrong type {WrongType}, expected {ExpectedType}: {Path}",
-                        wrongTypeItem.GetType().Name,
-                        expectedVideoType.Name,
-                        path);
-                    DeleteItem(wrongTypeItem, new DeleteOptions { DeleteFileLocation = false });
+                    var refined = RefineVideoKindAsync(wrongTypeItem, expectedVideoType, CancellationToken.None, path).GetAwaiter().GetResult();
+
+                    return GetMediaFileRecords(path).FirstOrDefault(value => value.GetType() == expectedVideoType) ?? refined;
                 }
             }
+
+            var expectedId = GetNewItemId(path, expectedVideoType);
 
             var resolved = ResolvePath(
                 _fileSystem.GetFileSystemInfo(path),
@@ -1381,6 +1585,9 @@ namespace Emby.Server.Implementations.Library
                 LibraryMonitor.Start();
                 IsScanRunning = false;
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            _taskManager.QueueScheduledTask<WarmImageCacheTask>();
         }
 
         public async Task ValidateTopLibraryFolders(CancellationToken cancellationToken, bool removeRoot = false)
@@ -1623,6 +1830,10 @@ namespace Emby.Server.Implementations.Library
 
             return item;
         }
+
+        /// <inheritdoc />
+        public BaseItem? GetRegisteredItem(Guid id)
+            => _cache.TryGet(id, out var item) ? item : null;
 
         /// <inheritdoc />
         public T? GetItemById<T>(Guid id)
@@ -2339,6 +2550,8 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public void CreateItems(IReadOnlyList<BaseItem> items, BaseItem? parent, CancellationToken cancellationToken)
         {
+            items = IncludeSameFileRecords(items, cancellationToken);
+
             // Resolve and add any local alternate version items that don't exist yet
             // This ensures they exist in the database when LinkedChildren are processed
             var allItems = new List<BaseItem>(items);
@@ -2346,6 +2559,9 @@ namespace Emby.Server.Implementations.Library
             var parentCollectionType = parent is not null ? GetTopFolderContentType(parent) : null;
             foreach (var item in items)
             {
+                // Parental controls filter on the stored score, so it has to match the ratings being saved.
+                item.OnMetadataChanged();
+
                 if (item is Video video && video.LocalAlternateVersions.Length > 0)
                 {
                     var videoType = video.GetType();
@@ -2365,6 +2581,12 @@ namespace Emby.Server.Implementations.Library
                             var altVideo = ResolveAlternateVersion(path, videoType, parentFolder, parentCollectionType);
                             if (altVideo is not null)
                             {
+                                if (altVideo is Movie or Episode)
+                                {
+                                    altVideo.IngestState = IngestState.Pending;
+                                    altVideo.PlaybackReadiness = PlaybackReadiness.Pending;
+                                }
+
                                 altVideo.OwnerId = video.Id;
                                 altVideo.SetPrimaryVersionId(video.Id);
                                 // ResolveAlternateVersion only sees the alternate's primary file.
@@ -2378,12 +2600,28 @@ namespace Emby.Server.Implementations.Library
                 }
             }
 
+            // An item whose media is probed after creation stays Pending (hidden from user-facing
+            // listings) until that probe succeeds. This is the only place Pending is assigned (c208).
+            foreach (var item in allItems)
+            {
+                if (item.DateLastRefreshed == DateTime.MinValue && MediaBrowser.Providers.MediaInfo.ProbeProvider.Supports(item))
+                {
+                    item.IngestState = IngestState.Pending;
+                    if (item is Movie or Episode)
+                    {
+                        item.PlaybackReadiness = PlaybackReadiness.Pending;
+                    }
+                }
+            }
+
             _persistenceService.SaveItems(allItems, cancellationToken);
 
             foreach (var item in allItems)
             {
                 RegisterItem(item);
             }
+
+            AssociatePermalinksAsync(allItems, cancellationToken).GetAwaiter().GetResult();
 
             if (parent is Folder folder)
             {
@@ -2543,14 +2781,38 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public async Task UpdateItemsAsync(IReadOnlyList<BaseItem> items, BaseItem parent, ItemUpdateType updateReason, CancellationToken cancellationToken)
         {
+            // Debug-only phase boundaries (c266): a start line precedes every await so a batch
+            // stuck in one phase is still attributable when no completion line follows. Batches
+            // are correlated by parent id and item count.
+            var batchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            var phaseStart = batchStart;
+
+            // A null parent is tolerated below (GetTopFolderContentType), so the log id must be too;
+            // the "as" form keeps the compiler's null-state of parent unchanged.
+            var parentId = (parent as BaseItem)?.Id;
+            _logger.LogDebug(
+                "Item batch phase savers start: parent={ParentId} count={Count} reason={Reason}",
+                parentId,
+                items.Count,
+                updateReason);
             foreach (var item in items)
             {
+                // Parental controls filter on the stored score, so it has to match the ratings being saved.
+                item.OnMetadataChanged();
+
                 item.DateLastSaved = DateTime.UtcNow;
                 await RunMetadataSavers(item, updateReason).ConfigureAwait(false);
 
                 // Modify again, so saved value is after write time of externally saved metadata
                 item.DateLastSaved = DateTime.UtcNow;
             }
+
+            _logger.LogDebug(
+                "Item batch phase savers done: parent={ParentId} count={Count} phaseMs={PhaseMs} totalMs={TotalMs}",
+                parentId,
+                items.Count,
+                System.Diagnostics.Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+                System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds);
 
             // Resolve and add any local alternate version items that don't exist yet
             // This ensures they exist in the database when LinkedChildren are processed
@@ -2578,6 +2840,12 @@ namespace Emby.Server.Implementations.Library
                             var altVideo = ResolveAlternateVersion(path, videoType, parentFolder, parentCollectionType);
                             if (altVideo is not null)
                             {
+                                if (altVideo is Movie or Episode)
+                                {
+                                    altVideo.IngestState = IngestState.Pending;
+                                    altVideo.PlaybackReadiness = PlaybackReadiness.Pending;
+                                }
+
                                 altVideo.OwnerId = video.Id;
                                 altVideo.SetPrimaryVersionId(video.Id);
                                 // ResolveAlternateVersion only sees the alternate's primary file.
@@ -2591,15 +2859,61 @@ namespace Emby.Server.Implementations.Library
                 }
             }
 
+            phaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            _logger.LogDebug(
+                "Item batch phase readiness start: parent={ParentId} count={Count} allCount={AllCount}",
+                parentId,
+                items.Count,
+                allItems.Count);
+            var changedReadinessIds = await _playbackPreparationService.FindChangedReadinessAsync(
+                allItems,
+                cancellationToken).ConfigureAwait(false);
+            foreach (var item in allItems.Where(item => changedReadinessIds.Contains(item.Id)))
+            {
+                item.PlaybackReadiness = PlaybackReadiness.Pending;
+                item.PlaybackReadyObjectIdentity = null;
+                item.PlaybackReadyAlgorithmVersion = null;
+            }
+
+            _logger.LogDebug(
+                "Item batch phase readiness done: parent={ParentId} count={Count} phaseMs={PhaseMs} totalMs={TotalMs}",
+                parentId,
+                items.Count,
+                System.Diagnostics.Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+                System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds);
+
+            phaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            _logger.LogDebug(
+                "Item batch phase repository save start: parent={ParentId} count={Count} allCount={AllCount}",
+                parentId,
+                items.Count,
+                allItems.Count);
             _persistenceService.SaveItems(allItems, cancellationToken);
 
             foreach (var item in allItems)
             {
-                if (!items.Contains(item))
-                {
-                    RegisterItem(item);
-                }
+                RegisterItem(item);
             }
+
+            _logger.LogDebug(
+                "Item batch phase repository save done: parent={ParentId} count={Count} phaseMs={PhaseMs} totalMs={TotalMs}",
+                parentId,
+                items.Count,
+                System.Diagnostics.Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+                System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds);
+
+            phaseStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            _logger.LogDebug(
+                "Item batch phase permalinks start: parent={ParentId} count={Count}",
+                parentId,
+                items.Count);
+            await AssociatePermalinksAsync(allItems, cancellationToken).ConfigureAwait(false);
+            _logger.LogDebug(
+                "Item batch phase permalinks done: parent={ParentId} count={Count} phaseMs={PhaseMs} totalMs={TotalMs}",
+                parentId,
+                items.Count,
+                System.Diagnostics.Stopwatch.GetElapsedTime(phaseStart).TotalMilliseconds,
+                System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds);
 
             if (parent is Folder folder)
             {
@@ -2636,9 +2950,93 @@ namespace Emby.Server.Implementations.Library
             }
         }
 
+        private IReadOnlyList<BaseItem> IncludeSameFileRecords(IReadOnlyList<BaseItem> items, CancellationToken cancellationToken)
+        {
+            var updates = items.ToDictionary(item => item.Id);
+            foreach (var source in items.OfType<Video>())
+            {
+                if (RetrieveItem(source.Id) is not Video stored || string.IsNullOrEmpty(stored.Path)
+                    || !GetMediaFileRecords(stored.Path).Any(record => record.Id.Equals(source.Id)))
+                {
+                    continue;
+                }
+
+                var versionIds = source.GetAllVersions().Select(version => version.Id).ToHashSet();
+                var aliases = _itemRepository.GetItemList(new InternalItemsQuery
+                {
+                    Path = stored.Path,
+                    Recursive = true,
+                    IncludeOwnedItems = true,
+                    GroupByPresentationUniqueKey = false,
+                    EnableTotalRecordCount = false
+                }).OfType<Video>().Where(record => !record.Id.Equals(source.Id) && versionIds.Contains(record.Id)).ToArray();
+                if (aliases.Length == 0)
+                {
+                    continue;
+                }
+
+                var streams = _mediaStreamRepository.GetMediaStreams(new MediaStreamQuery { ItemId = source.Id });
+                var attachments = _appHost.Resolve<IMediaAttachmentRepository>();
+                var sourceAttachments = attachments.GetMediaAttachments(new MediaAttachmentQuery { ItemId = source.Id });
+                foreach (var record in aliases)
+                {
+                    var alias = updates.TryGetValue(record.Id, out var pending) ? (Video)pending
+                        : GetItemById<Video>(record.Id) ?? record;
+                    // These records explicitly represent the same physical file.
+                    // Keep their IDs, title metadata and per-version user data,
+                    // while their filename and media probe describe that file.
+                    alias.Path = source.Path;
+                    alias.DateLastSaved = source.DateLastSaved;
+                    alias.AdditionalParts = source.AdditionalParts.ToArray();
+                    alias.Container = source.Container;
+                    alias.Size = source.Size;
+                    alias.TotalBitrate = source.TotalBitrate;
+                    alias.RunTimeTicks = source.RunTimeTicks;
+                    alias.Timestamp = source.Timestamp;
+                    alias.Width = source.Width;
+                    alias.Height = source.Height;
+                    alias.DefaultVideoStreamIndex = source.DefaultVideoStreamIndex;
+                    alias.HasSubtitles = source.HasSubtitles;
+                    alias.SubtitleFiles = source.SubtitleFiles.ToArray();
+                    alias.AudioFiles = source.AudioFiles.ToArray();
+                    alias.VideoType = source.VideoType;
+                    alias.Video3DFormat = source.Video3DFormat;
+                    alias.IsoType = source.IsoType;
+                    alias.AspectRatio = source.AspectRatio;
+                    alias.IngestState = source.IngestState;
+                    alias.PlaybackReadiness = source.PlaybackReadiness;
+                    alias.PlaybackReadyObjectIdentity = source.PlaybackReadyObjectIdentity;
+                    alias.PlaybackReadyAlgorithmVersion = source.PlaybackReadyAlgorithmVersion;
+                    _mediaStreamRepository.SaveMediaStreams(alias, streams, cancellationToken);
+                    attachments.SaveMediaAttachments(alias.Id, sourceAttachments, cancellationToken);
+                    updates[alias.Id] = alias;
+                }
+            }
+
+            return updates.Values.ToArray();
+        }
+
         /// <inheritdoc />
         public Task UpdateItemAsync(BaseItem item, BaseItem parent, ItemUpdateType updateReason, CancellationToken cancellationToken)
             => UpdateItemsAsync([item], parent, updateReason, cancellationToken);
+
+        private async Task AssociatePermalinksAsync(IReadOnlyList<BaseItem> items, CancellationToken token)
+        {
+            foreach (var item in items.Where(item => item.SourceType == SourceType.Library
+                && !item.ExtraType.HasValue && (item is Video or Series or Season or BoxSet)))
+            {
+                try
+                {
+                    await _permalinkManager.Value.EnsurePermalinkIdsAsync(item, token).ConfigureAwait(false);
+                }
+                catch (PermalinkException exception) when (exception.IsItemScoped)
+                {
+                    // A title's conflicting metadata must not abort an entire scan.
+                    // Its own link continues to report the specific conflict.
+                    _logger.LogWarning(exception, "Cannot associate permalink for {ItemId}: {PermalinkCode}", item.Id, exception.Code);
+                }
+            }
+        }
 
         /// <inheritdoc />
         public async Task ReattachUserDataAsync(BaseItem item, CancellationToken cancellationToken)
@@ -2648,12 +3046,26 @@ namespace Emby.Server.Implementations.Library
 
         public async Task RunMetadataSavers(BaseItem item, ItemUpdateType updateReason)
         {
+            if (item is Video video)
+            {
+                var primaryId = video.PrimaryVersionId ?? (!video.ExtraType.HasValue ? video.OwnerId : Guid.Empty);
+                if (!primaryId.Equals(Guid.Empty) && GetItemById<Video>(primaryId) is { } primary
+                    && string.Equals(primary.Path, video.Path, StringComparison.Ordinal))
+                {
+                    // A retained same-file ID has no separate physical NFO.
+                    // The canonical file record owns that shared sidecar.
+                    return;
+                }
+            }
+
             if (item.IsFileProtocol)
             {
                 await ProviderManager.SaveMetadataAsync(item, updateReason).ConfigureAwait(false);
             }
 
-            await UpdateImagesAsync(item, updateReason >= ItemUpdateType.ImageUpdate).ConfigureAwait(false);
+            // Plain metadata edits can use the existing artwork staleness checks.
+            var forceImageUpdate = updateReason >= ItemUpdateType.ImageUpdate && updateReason != ItemUpdateType.MetadataEdit;
+            await UpdateImagesAsync(item, forceImageUpdate).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -2863,7 +3275,8 @@ namespace Emby.Server.Implementations.Library
                 "views",
                 _fileSystem.GetValidFilename(viewType.ToString()));
 
-            var id = GetNewItemId(path + "_namedview_" + name, typeof(UserView));
+            // The display name is localized, so it must not take part in the id.
+            var id = GetNewItemId(path + "_namedview_" + viewType.ToString(), typeof(UserView));
 
             var item = GetItemById(id) as UserView;
 
@@ -2904,12 +3317,7 @@ namespace Emby.Server.Implementations.Library
             CollectionType? viewType,
             string sortName)
         {
-            var parentIdString = parentId.IsEmpty()
-                ? null
-                : parentId.ToString("N", CultureInfo.InvariantCulture);
-            var idValues = "38_namedview_" + name + user.Id.ToString("N", CultureInfo.InvariantCulture) + (parentIdString ?? string.Empty) + (viewType?.ToString() ?? string.Empty);
-
-            var id = GetNewItemId(idValues, typeof(UserView));
+            var id = GetNamedViewId(user, name, parentId, viewType);
 
             var path = Path.Combine(_configurationManager.ApplicationPaths.InternalMetadataPath, "views", id.ToString("N", CultureInfo.InvariantCulture));
 
@@ -2962,6 +3370,26 @@ namespace Emby.Server.Implementations.Library
             return item;
         }
 
+        /// <inheritdoc />
+        public Guid GetNamedViewId(User user, string name, Guid parentId, CollectionType? viewType)
+        {
+            var parentIdString = parentId.IsEmpty()
+                ? null
+                : parentId.ToString("N", CultureInfo.InvariantCulture);
+            // The name is either localized (grouped views) or the library folder's own name.
+            var idValues = "38_namedview_" + user.Id.ToString("N", CultureInfo.InvariantCulture) + (parentIdString ?? string.Empty) + (viewType?.ToString() ?? string.Empty);
+
+            return GetNewItemId(idValues, typeof(UserView));
+        }
+
+        /// <inheritdoc />
+        public Guid GetShadowViewId(string name, Guid parentId, CollectionType? viewType)
+        {
+            var idValues = "38_namedview_" + name + parentId + (viewType?.ToString() ?? string.Empty);
+
+            return GetNewItemId(idValues, typeof(UserView));
+        }
+
         public UserView GetShadowView(
             BaseItem parent,
             CollectionType? viewType,
@@ -2972,9 +3400,7 @@ namespace Emby.Server.Implementations.Library
             var name = parent.Name;
             var parentId = parent.Id;
 
-            var idValues = "38_namedview_" + name + parentId + (viewType?.ToString() ?? string.Empty);
-
-            var id = GetNewItemId(idValues, typeof(UserView));
+            var id = GetShadowViewId(name, parentId, viewType);
 
             var path = parent.Path;
 
@@ -3038,7 +3464,7 @@ namespace Emby.Server.Implementations.Library
             var parentIdString = parentId.IsEmpty()
                 ? null
                 : parentId.ToString("N", CultureInfo.InvariantCulture);
-            var idValues = "37_namedview_" + name + (parentIdString ?? string.Empty) + (viewType?.ToString() ?? string.Empty);
+            var idValues = "37_namedview_" + (parentIdString ?? string.Empty) + (viewType?.ToString() ?? string.Empty);
             if (!string.IsNullOrEmpty(uniqueId))
             {
                 idValues += uniqueId;
@@ -3659,7 +4085,9 @@ namespace Emby.Server.Implementations.Library
             }
 
             var rootFolderPath = _configurationManager.ApplicationPaths.DefaultUserViewsPath;
-            var virtualFolderPath = Path.Combine(rootFolderPath, virtualFolderName);
+            var virtualFolderPath = FileSystemHelper.GetChildPath(rootFolderPath, virtualFolderName)
+                ?? throw new FileNotFoundException(
+                    string.Format(CultureInfo.InvariantCulture, "The media collection {0} does not exist", virtualFolderName));
 
             CreateShortcut(virtualFolderPath, pathInfo);
 
@@ -3680,7 +4108,9 @@ namespace Emby.Server.Implementations.Library
             ArgumentNullException.ThrowIfNull(mediaPath);
 
             var rootFolderPath = _configurationManager.ApplicationPaths.DefaultUserViewsPath;
-            var virtualFolderPath = Path.Combine(rootFolderPath, virtualFolderName);
+            var virtualFolderPath = FileSystemHelper.GetChildPath(rootFolderPath, virtualFolderName)
+                ?? throw new FileNotFoundException(
+                    string.Format(CultureInfo.InvariantCulture, "The media collection {0} does not exist", virtualFolderName));
 
             var libraryOptions = CollectionFolder.GetLibraryOptions(virtualFolderPath);
 
@@ -3719,7 +4149,8 @@ namespace Emby.Server.Implementations.Library
 
             var rootFolderPath = _configurationManager.ApplicationPaths.DefaultUserViewsPath;
 
-            var path = Path.Combine(rootFolderPath, name);
+            var path = FileSystemHelper.GetChildPath(rootFolderPath, name)
+                ?? throw new FileNotFoundException("The media folder does not exist");
 
             if (!Directory.Exists(path))
             {
@@ -3785,7 +4216,9 @@ namespace Emby.Server.Implementations.Library
             ArgumentException.ThrowIfNullOrEmpty(mediaPath);
 
             var rootFolderPath = _configurationManager.ApplicationPaths.DefaultUserViewsPath;
-            var virtualFolderPath = Path.Combine(rootFolderPath, virtualFolderName);
+            var virtualFolderPath = FileSystemHelper.GetChildPath(rootFolderPath, virtualFolderName)
+                ?? throw new FileNotFoundException(
+                    string.Format(CultureInfo.InvariantCulture, "The media collection {0} does not exist", virtualFolderName));
 
             if (!Directory.Exists(virtualFolderPath))
             {

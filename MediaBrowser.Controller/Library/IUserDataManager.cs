@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-12.
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -100,11 +101,45 @@ namespace MediaBrowser.Controller.Library
         bool UpdatePlayState(BaseItem item, UserItemData data, long? reportedPositionTicks);
 
         /// <summary>
+        /// Updates playstate for an item and returns true or false indicating if it was played to completion.
+        /// For episodes, the caller may pass the canonical content-end boundary so that crossing it
+        /// marks the episode watched even when the reported position is below MaxResumePct.
+        /// </summary>
+        /// <param name="item">Item to update.</param>
+        /// <param name="data">Data to update.</param>
+        /// <param name="reportedPositionTicks">New playstate.</param>
+        /// <param name="episodeContentEndTicks">The canonical episode content-end boundary in ticks, when the item is an episode; otherwise <c>null</c>.</param>
+        /// <returns>True if playstate was updated.</returns>
+        bool UpdatePlayState(BaseItem item, UserItemData data, long? reportedPositionTicks, long? episodeContentEndTicks);
+
+        /// <summary>
         /// Clears any stored audio and subtitle stream selections for the given user/item pair.
         /// Used when the user has opted out of remembering selections.
         /// </summary>
         /// <param name="user">The user.</param>
         /// <param name="item">The item.</param>
         void ResetPlaybackStreamSelections(User user, BaseItem item);
+
+        /// <summary>
+        /// Reads an item's playback progress together with its playback revision, consistently
+        /// (both from one transaction). The returned state's ServerId is left empty for the caller.
+        /// </summary>
+        /// <param name="user">The user.</param>
+        /// <param name="item">The item.</param>
+        /// <returns>The playback progress state.</returns>
+        PlaybackProgressStateDto GetPlaybackProgressState(User user, BaseItem item);
+
+        /// <summary>
+        /// Applies an offline playback progress operation if and only if the item's playback revision
+        /// still equals the operation's baseline. The compare, the playback write, the revision
+        /// advance and the operation receipt commit in one database transaction; an identical retry
+        /// returns the recorded outcome without writing again.
+        /// </summary>
+        /// <param name="user">The authenticated user.</param>
+        /// <param name="item">The target item, already checked for existence and access.</param>
+        /// <param name="deviceId">The authenticated device id.</param>
+        /// <param name="operation">The operation.</param>
+        /// <returns>The outcome. The State's ServerId is left empty for the caller.</returns>
+        PlaybackProgressOperationResultDto ApplyPlaybackProgressOperation(User user, BaseItem item, string deviceId, PlaybackProgressOperationDto operation);
     }
 }
