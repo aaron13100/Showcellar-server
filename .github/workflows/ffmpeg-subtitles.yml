@@ -61,7 +61,12 @@ jobs:
           brew_repository="$(brew --repo)"
           git -C "$brew_repository" fetch --depth=1 --force origin refs/tags/6.0.18:refs/tags/6.0.18
           git -C "$brew_repository" checkout --force --detach "$HOMEBREW_BREW_COMMIT"
-          test "$(brew --version | head -n 1)" = 'Homebrew 6.0.18'
+          # The commit is the identity. The displayed version depends on how the runner's clone resolves tags.
+          test "$(git -C "$brew_repository" rev-parse HEAD)" = "$HOMEBREW_BREW_COMMIT"
+          git -C "$brew_repository" diff --quiet HEAD
+          brew_version="$(brew --version)"
+          brew_version="${brew_version%%$'\n'*}"
+          echo "$brew_version at $HOMEBREW_BREW_COMMIT"
           core="$(brew --repo homebrew/core)"
           test -d "$core/.git"
           git -C "$core" fetch --depth=1 origin "$HOMEBREW_CORE_COMMIT"
@@ -70,7 +75,7 @@ jobs:
           formulae=(wget subversion autoconf automake cmake meson ninja pkg-config coreutils make python-setuptools pcre2 libtool gnu-sed gnu-tar nasm quilt texinfo)
           {
             printf 'HOMEBREW_NO_AUTO_UPDATE=1\nHOMEBREW_NO_INSTALL_FROM_API=1\nHOMEBREW_NO_INSTALL_UPGRADE=1\n'
-            printf 'homebrew_version=%s\ncore_commit=%s\n' "$(brew --version | head -n 1)" "$HOMEBREW_CORE_COMMIT"
+            printf 'homebrew_version=%s\nhomebrew_commit=%s\ncore_commit=%s\n' "$brew_version" "$HOMEBREW_BREW_COMMIT" "$HOMEBREW_CORE_COMMIT"
             for formula in "${formulae[@]}"; do
               brew list --versions "$formula" || true
             done
@@ -79,8 +84,8 @@ jobs:
           brew info --json=v2 "${formulae[@]}" > "$RUNNER_TEMP/output/homebrew-formula-info.json"
           {
             printf 'HOMEBREW_NO_AUTO_UPDATE=1\nHOMEBREW_NO_INSTALL_FROM_API=1\nHOMEBREW_NO_INSTALL_UPGRADE=1\n'
-            printf 'homebrew_version=%s\ncore_commit=%s\ncore_path=%s\n' \
-              "$(brew --version | head -n 1)" "$(git -C "$core" rev-parse HEAD)" "$core"
+            printf 'homebrew_version=%s\nhomebrew_commit=%s\ncore_commit=%s\ncore_path=%s\n' \
+              "$brew_version" "$HOMEBREW_BREW_COMMIT" "$(git -C "$core" rev-parse HEAD)" "$core"
             brew list --versions "${formulae[@]}"
             for tool in wget svn autoconf automake cmake meson ninja pkg-config nproc make python3 glibtoolize sed gsed gtar nasm quilt makeinfo cp install mkdir rm mv tar xargs stat readlink mktemp; do
               printf '%s\t%s\n' "$tool" "$(command -v "$tool" || true)"
