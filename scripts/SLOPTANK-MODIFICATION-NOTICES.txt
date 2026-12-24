@@ -1,4 +1,4 @@
 # SlopTank modification notice: added or changed by SlopTank on 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
 # Scope: exact same-directory paths only.
 # Columns: path<TAB>change-dates<TAB>git-mode<TAB>sha256
-product-identity-manifest.json	2026-09-08,2026-10-14,2026-11-15,2026-12-24	100644	9b29cf4b28b75ce10425e4147d94319668ae6f890731e7e9783cc15ea533296e
+product-identity-manifest.json	2026-09-08,2026-10-14,2026-11-15,2026-12-24	100644	aea5131e2e5fcd12b951a203554e2e0d6ab978a52f259ab643f4a65782b4917e

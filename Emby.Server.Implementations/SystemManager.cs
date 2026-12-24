@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-24.
 using System;
 using System.Linq;
 using System.Threading.Tasks;
@@ -60,7 +61,7 @@ public class SystemManager : ISystemManager
             HasPendingRestart = _applicationHost.HasPendingRestart,
             IsShuttingDown = _applicationLifetime.ApplicationStopping.IsCancellationRequested,
             Version = _applicationHost.ApplicationVersionString,
-            ProductName = _applicationHost.Name,
+            ProductName = PublicSystemInfo.ReportedProductName,
             WebSocketPortNumber = _applicationHost.HttpPort,
             CompletedInstallations = _installationManager.CompletedInstallations.ToArray(),
             Id = _applicationHost.SystemId,
@@ -114,7 +115,7 @@ public class SystemManager : ISystemManager
         return new PublicSystemInfo
         {
             Version = _applicationHost.ApplicationVersionString,
-            ProductName = _applicationHost.Name,
+            ProductName = PublicSystemInfo.ReportedProductName,
             Id = _applicationHost.SystemId,
             ServerName = _applicationHost.FriendlyName,
             LocalAddress = _applicationHost.GetSmartApiUrl(request),

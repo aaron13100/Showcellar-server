@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated": "2026-07-23",
+  "updated": "2026-12-24",
   "summary": "Policy for scripts/check-product-identity.py: SlopTank is a fork of Jellyfin and must not present Jellyfin's product identity (name, logo, tagline, donation and support channels) as its own, per the upstream trademark policy at https://jellyfin.org/docs/project/branding/. Compatibility identifiers (wire protocol, plugin ABI, package names, persisted data identity) and GPL attribution are explicitly permitted and must never be flagged: removing those breaks running software or violates the licence, which is worse than the problem this guard solves.",
   "compatibility": {
     "matching": "identity_rules patterns are Python regexes applied case-insensitively to each line of every git-tracked text file; a rule with a paths regex only scans matching POSIX repo-relative paths. allowlist entries are tested first and win. forbidden_paths match paths, forbidden_blobs match the SHA-256 of file bytes.",
@@ -68,14 +68,14 @@
     {
       "id": "PI-005",
       "title": "Assembly identity claims Jellyfin",
-      "reason": "AssemblyProduct flows to /System/Info ProductName (the name every client displays) and AssemblyCompany claims the build's producer. AssemblyCopyright is mandatory GPL attribution and must stay verbatim; it is allowlisted, never flagged.",
+      "reason": "AssemblyProduct is the product name stamped on every binary and the server's own name (/System/Ping, User-Agent) and AssemblyCompany claims the build's producer. AssemblyCopyright is mandatory GPL attribution and must stay verbatim; it is allowlisted, never flagged.",
       "pattern": "Assembly(Product|Company)\\s*\\(\\s*\"[^\"]*Jellyfin",
       "must_flag": [
         {"path": "Emby.Photos/Properties/AssemblyInfo.cs", "line": "[assembly: AssemblyProduct(\"Jellyfin Server\")]"},
         {"path": "Emby.Photos/Properties/AssemblyInfo.cs", "line": "[assembly: AssemblyCompany(\"Jellyfin Project\")]"}
       ],
       "must_pass": [
-        {"path": "SharedVersion.cs", "line": "[assembly: AssemblyProduct(\"SlopTank Server\")]"},
+        {"path": "SharedVersion.cs", "line": "[assembly: AssemblyProduct(\"Showcellar Server\")]"},
         {"path": "Emby.Photos/Properties/AssemblyInfo.cs", "line": "[assembly: AssemblyCopyright(\"Copyright (c) 2019 Jellyfin Contributors. Code released under the GNU General Public License\")]"}
       ]
     },
@@ -134,6 +134,23 @@
       "must_pass": [
         {"path": "src/strings/en-us.json", "line": "    \"SettingsSaved\": \"Settings saved.\","}
       ]
+    },
+    {
+      "id": "PI-010",
+      "title": "The name 'Jellyfin Server' used as ours",
+      "reason": "This product is Showcellar. The server reports 'Jellyfin Server' as ProductName only because Jellyfin's official apps require it, from the single constant PublicSystemInfo.ReportedProductName (PIX-006); use the constant, and write Showcellar Server everywhere else. Case-sensitive: lowercase 'Jellyfin server' in prose names upstream's software.",
+      "pattern": "(?-i:Jellyfin Server)",
+      "must_flag": [
+        {"path": "Emby.Server.Implementations/SystemManager.cs", "line": "            ProductName = \"Jellyfin Server\","},
+        {"path": "Jellyfin.Server/StartupOptions.cs", "line": "        [Option(\"published-server-url\", Required = false, HelpText = \"Jellyfin Server URL to publish\")]"},
+        {"path": "MediaBrowser.Model/System/PublicSystemInfo.cs", "line": "        /// The server calls itself Jellyfin Server."},
+        {"path": "src/components/about.js", "line": "const title = 'Jellyfin Server';"}
+      ],
+      "must_pass": [
+        {"path": "MediaBrowser.Model/System/PublicSystemInfo.cs", "line": "        public const string ReportedProductName = \"Jellyfin Server\";"},
+        {"path": "src/components/playbackSettings.js", "line": "// capabilities are fetched from the Jellyfin server"},
+        {"path": "src/Jellyfin.Networking/AutoDiscoveryHost.cs", "line": "if (text.Contains(\"who is JellyfinServer?\", StringComparison.OrdinalIgnoreCase))"}
+      ]
     }
   ],
   "forbidden_paths": [
@@ -190,6 +207,23 @@
       "id": "PIX-005",
       "reason": "This policy file necessarily contains the forbidden strings as its own patterns and samples.",
       "path_pattern": "(^|/)product-identity-manifest\\.json$"
+    },
+    {
+      "id": "PIX-006",
+      "reason": "The one definition of the ProductName the server reports, required by Jellyfin's official apps; no screen shows it.",
+      "path_pattern": "^MediaBrowser\\.Model/System/PublicSystemInfo\\.cs$",
+      "line_pattern": "const string ReportedProductName = \"Jellyfin Server\";"
+    },
+    {
+      "id": "PIX-007",
+      "reason": "Upstream's Unraid template installs upstream's own jellyfin/jellyfin image, so it names that software accurately (class D).",
+      "path_pattern": "^deployment/unraid/docker-templates/jellyfin\\.xml$"
+    },
+    {
+      "id": "PIX-008",
+      "reason": "Upstream's developer-container label, in an upstream file this fork does not modify; the product never shows it.",
+      "path_pattern": "^\\.devcontainer/devcontainer\\.json$",
+      "line_pattern": "\"name\": \"Development Jellyfin Server\""
     }
   ],
   "clean_samples": [

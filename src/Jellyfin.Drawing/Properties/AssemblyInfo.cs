@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-07-21, 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-21, 2026-09-08, 2026-09-09, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("SlopTank")]
-[assembly: AssemblyProduct("SlopTank Server")]
+[assembly: AssemblyProduct("Showcellar Server")]
 [assembly: AssemblyCopyright("Copyright ©  2019 Jellyfin Contributors. Code released under the GNU General Public License")]
 [assembly: AssemblyTrademark("")]
 [assembly: AssemblyCulture("")]

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-24.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -181,7 +182,7 @@ public sealed class SetupServer : IDisposable
                                             var sysInfo = new PublicSystemInfo
                                             {
                                                 Version = jfApplicationHost.ApplicationVersionString,
-                                                ProductName = jfApplicationHost.Name,
+                                                ProductName = PublicSystemInfo.ReportedProductName,
                                                 Id = jfApplicationHost.SystemId,
                                                 ServerName = jfApplicationHost.FriendlyName,
                                                 LocalAddress = jfApplicationHost.GetSmartApiUrl(context.Request),

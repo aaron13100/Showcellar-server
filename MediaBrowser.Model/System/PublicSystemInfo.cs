@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-24.
 #nullable disable
 #pragma warning disable CS1591
 
@@ -7,6 +8,12 @@ namespace MediaBrowser.Model.System
 {
     public class PublicSystemInfo
     {
+        /// <summary>
+        /// The <see cref="ProductName"/> every server reports. Jellyfin's official apps refuse to add a server
+        /// that reports any other name. No screen shows this value: the visible product name is Showcellar.
+        /// </summary>
+        public const string ReportedProductName = "Jellyfin Server";
+
         /// <summary>
         /// Gets or sets the local address.
         /// </summary>
@@ -26,7 +33,7 @@ namespace MediaBrowser.Model.System
         public string Version { get; set; }
 
         /// <summary>
-        /// Gets or sets the product name. This is the AssemblyProduct name.
+        /// Gets or sets the product name. Servers send <see cref="ReportedProductName"/>.
         /// </summary>
         public string ProductName { get; set; }
 

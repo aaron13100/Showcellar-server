@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-09-20, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-20, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-24.
 using System.Collections.Generic;
 using CommandLine;
 using Emby.Server.Implementations;
@@ -66,7 +66,7 @@ namespace Jellyfin.Server
         public string? PackageName { get; set; }
 
         /// <inheritdoc />
-        [Option("published-server-url", Required = false, HelpText = "Jellyfin Server URL to publish via auto discover process")]
+        [Option("published-server-url", Required = false, HelpText = "Server URL to publish via auto discover process")]
         public string? PublishedServerUrl { get; set; }
 
         /// <summary>
