@@ -1,4 +1,4 @@
-<!-- SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-07-25, 2026-12-24. -->
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-07-25, 2026-12-24, 2026-12-25. -->
 <h1 align="center">Showcellar Server</h1>
 <h3 align="center">The backend for your personal media tank</h3>
 
@@ -114,12 +114,12 @@ As Jellyfin will run on a container on a GitHub hosted server, JF needs to handl
 **NOTE:** When first opening the server instance with any WebUI, you will be sent to the login instead of the setup page. Refresh the login page once and you should be redirected to the Setup.
 
 There are two configurations for you to choose from.
-#### Default - Development Jellyfin Server
+#### Default configuration
 This creates a container that has everything to run and debug the Jellyfin Media server but does not setup anything else. Each time you create a new container you have to run through the whole setup again. There is also no ffmpeg, webclient or media preloaded. Use the `.NET Launch (nowebclient)` launch config to start the server.
 
 > Keep in mind that as this has no web client you have to connect to it via an external client. This can be just another codespace container running the WebUI. vuejs does not work from the get-go as it does not support the setup steps.
 
-#### Development Jellyfin Server ffmpeg
+#### Configuration with ffmpeg
 this extends the default server with a default installation of ffmpeg6 though the means described here: https://jellyfin.org/docs/general/installation/linux#repository-manual
 If you want to install a specific ffmpeg version, follow the comments embedded in the `.devcontainer/Dev - Server Ffmpeg/install.ffmpeg.sh` file.
 
