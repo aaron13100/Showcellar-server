@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-09, 2026-09-14, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-09, 2026-09-14, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-24, 2026-12-25.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -326,20 +326,25 @@ public sealed class SystemDeepHealthProbe : IDeepHealthProbe
             => Access(path, ExecuteAccess) == 0;
 
         [DllImport("libc", EntryPoint = "access", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int Access(
             [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
             int mode);
 
         [DllImport("libc", EntryPoint = "getuid")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetUserId();
 
         [DllImport("libc", EntryPoint = "geteuid")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetEffectiveUserId();
 
         [DllImport("libc", EntryPoint = "getgid")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetGroupId();
 
         [DllImport("libc", EntryPoint = "getegid")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern uint GetEffectiveGroupId();
     }
 }

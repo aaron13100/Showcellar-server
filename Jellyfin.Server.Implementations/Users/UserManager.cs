@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-09, 2026-10-12, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-05, 2026-12-06, 2026-12-23, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-09, 2026-10-12, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-05, 2026-12-06, 2026-12-23, 2026-12-24, 2026-12-25.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -492,11 +492,11 @@ namespace Jellyfin.Server.Implementations.Users
                         newUser.Id = requestedId;
                     }
 
-                // Provider routing, password seal and the caller's initial
-                // policy fields all land on the entity BEFORE the single
-                // SaveChanges below: the insert transaction persists the
-                // complete sealed user, so no reader and no UserCreated
-                // observer can ever see an accessible passwordless row.
+                    // Provider routing, password seal and the caller's initial
+                    // policy fields all land on the entity BEFORE the single
+                    // SaveChanges below: the insert transaction persists the
+                    // complete sealed user, so no reader and no UserCreated
+                    // observer can ever see an accessible passwordless row.
                     if (!string.IsNullOrEmpty(options.AuthenticationProviderId))
                     {
                         newUser.AuthenticationProviderId = options.AuthenticationProviderId;
@@ -507,11 +507,11 @@ namespace Jellyfin.Server.Implementations.Users
                         newUser.PasswordResetProviderId = options.PasswordResetProviderId;
                     }
 
-                // The seal goes through the canonical default-provider
-                // hashing path (the one ChangePassword itself uses), applied
-                // to the in-memory entity inside this same transaction. The
-                // password is required non-empty above: an empty seal is
-                // exactly the passwordless default this overload removes.
+                    // The seal goes through the canonical default-provider
+                    // hashing path (the one ChangePassword itself uses), applied
+                    // to the in-memory entity inside this same transaction. The
+                    // password is required non-empty above: an empty seal is
+                    // exactly the passwordless default this overload removes.
                     await _defaultAuthenticationProvider.ChangePassword(newUser, options.GetPasswordForCreation()).ConfigureAwait(false);
 
                     if (options.Permissions is not null)

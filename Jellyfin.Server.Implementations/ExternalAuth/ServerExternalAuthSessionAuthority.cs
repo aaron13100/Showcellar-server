@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-08, 2026-11-15, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-08, 2026-11-15, 2026-12-24, 2026-12-25.
 
 using System;
 using System.Collections.Generic;
@@ -201,11 +201,11 @@ public sealed class ServerExternalAuthSessionAuthority : IExternalAuthSessionAut
     /// <returns>The device holding the session token, or null.</returns>
     private async Task<Device?> ResolveDeviceAsync(string token, CancellationToken cancellationToken)
     {
-        var device = _deviceManager.GetDevices(
-            new DeviceQuery { AccessToken = token }).Items.FirstOrDefault();
-        if (device is not null)
+        var devices = _deviceManager.GetDevices(
+            new DeviceQuery { AccessToken = token }).Items;
+        if (devices.Count > 0)
         {
-            return device;
+            return devices[0];
         }
 
         var dbContext = await _dbProvider.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
