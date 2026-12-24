@@ -57,20 +57,26 @@ jobs:
           HOMEBREW_NO_INSTALL_FROM_API: "1"
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
         run: |
+          set -x
           # Runner images move to newer Homebrew releases; use the one these pinned formulae were built with.
           brew_repository="$(brew --repo)"
           git -C "$brew_repository" fetch --depth=1 --force origin refs/tags/6.0.18:refs/tags/6.0.18
           git -C "$brew_repository" checkout --force --detach "$HOMEBREW_BREW_COMMIT"
-          # The commit is the identity. The displayed version depends on how the runner's clone resolves tags.
+          # The commit is the identity; the version text is only recorded.
           test "$(git -C "$brew_repository" rev-parse HEAD)" = "$HOMEBREW_BREW_COMMIT"
           git -C "$brew_repository" diff --quiet HEAD
           brew_version="$(brew --version)"
           brew_version="${brew_version%%$'\n'*}"
           echo "$brew_version at $HOMEBREW_BREW_COMMIT"
           core="$(brew --repo homebrew/core)"
-          test -d "$core/.git"
-          git -C "$core" fetch --depth=1 origin "$HOMEBREW_CORE_COMMIT"
-          git -C "$core" checkout --detach "$HOMEBREW_CORE_COMMIT"
+          # Current runner images ship without a homebrew-core clone, so make one at the pinned commit.
+          mkdir -p "$core"
+          git -C "$core" init --quiet
+          git -C "$core" fetch --depth=1 https://github.com/Homebrew/homebrew-core.git "$HOMEBREW_CORE_COMMIT"
+          git -C "$core" checkout --force --detach "$HOMEBREW_CORE_COMMIT"
+          if ! git -C "$core" remote get-url origin; then
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+          fi
           test "$(git -C "$core" rev-parse HEAD)" = "$HOMEBREW_CORE_COMMIT"
           formulae=(wget subversion autoconf automake cmake meson ninja pkg-config coreutils make python-setuptools pcre2 libtool gnu-sed gnu-tar nasm quilt texinfo)
           {
