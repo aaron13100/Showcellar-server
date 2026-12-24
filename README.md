@@ -1,32 +1,33 @@
-<h1 align="center">SlopTank Server</h1>
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-07-25, 2026-12-24. -->
+<h1 align="center">Showcellar Server</h1>
 <h3 align="center">The backend for your personal media tank</h3>
 
 ---
 
 <p align="center">
-<img alt="SlopTank logo" src=".github/sloptank-mark.svg" width="160"/>
+<img alt="Showcellar logo" src=".github/sloptank-mark.svg" width="160"/>
 <br/>
 <br/>
-<a href="https://github.com/aaron13100/SlopTank-server/blob/master/LICENSE">
-<img alt="GPL 2.0 License" src="https://img.shields.io/github/license/aaron13100/SlopTank-server.svg"/>
+<a href="https://github.com/aaron13100/Showcellar-server/blob/master/LICENSE">
+<img alt="GPL 2.0 License" src="https://img.shields.io/github/license/aaron13100/Showcellar-server.svg"/>
 </a>
-<a href="https://github.com/aaron13100/SlopTank-server/issues">
-<img alt="Issues" src="https://img.shields.io/github/issues/aaron13100/SlopTank-server.svg"/>
+<a href="https://github.com/aaron13100/Showcellar-server/issues">
+<img alt="Issues" src="https://img.shields.io/github/issues/aaron13100/Showcellar-server.svg"/>
 </a>
 </p>
 
 ---
 
-SlopTank Server manages and streams personal media to SlopTank and other compatible clients.
+Showcellar Server manages and streams personal media to Showcellar and other compatible clients.
 Everyone is welcome to contribute, including contributors using AI-assisted development tools.
 
-SlopTank Server is an independent fork based on
+Showcellar Server is an independent fork based on
 [Jellyfin](https://github.com/jellyfin/jellyfin). It is not affiliated with, endorsed by, or
 supported by the Jellyfin project. Jellyfin remains credited as the upstream project under the
 terms of the repository's GPL-2.0 license.
 
 The matching web client lives at
-[aaron13100/SlopTank](https://github.com/aaron13100/SlopTank).
+[aaron13100/Showcellar](https://github.com/aaron13100/Showcellar).
 
 ## Server Development
 
@@ -45,7 +46,7 @@ Instructions to run this project from the command line are included here, but yo
 After dependencies have been installed you will need to clone a local copy of this repository. If you just want to run the server from source you can clone this repository directly, but if you are intending to contribute code changes to the project, you should [set up your own fork](https://jellyfin.org/docs/general/contributing/development.html#set-up-your-copy-of-the-repo) of the repository. The following example shows how you can clone the repository directly over HTTPS.
 
 ```bash
-git clone https://github.com/aaron13100/SlopTank-server.git
+git clone https://github.com/aaron13100/Showcellar-server.git
 ```
 
 ### Installing the Web Client
