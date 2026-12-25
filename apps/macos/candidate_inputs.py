@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-13, 2026-11-14, 2026-11-15, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-13, 2026-11-14, 2026-11-15, 2026-12-24, 2026-12-25.
 """Validate retained macOS build inputs against GitHub and Git history."""
 import argparse
 import json
@@ -22,6 +22,9 @@ ALLOWED = {WORKFLOW, 'apps/macos/candidate_inputs.py', 'apps/macos/source_assets
            'apps/macos/smoke_receipt_reuse.py', 'apps/macos/smoke_gui_controls.py',
            'apps/macos/playback_retention.py', 'apps/macos/macos_distribution.py',
            'apps/macos/SLOPTANK-MODIFICATION-NOTICES.txt'}
+# Read only when the finished components are put together, so a change here never needs new components.
+# Package.swift describes the launcher for local development; the release compiles it without that file.
+ASSEMBLY_ONLY = {'README.md', 'apps/macos/Info.plist', 'apps/macos/package-dmg.py', 'apps/macos/Package.swift'}
 
 
 def require(condition: bool, message: str) -> None:
@@ -73,12 +76,12 @@ def require_jobs(endpoint: str, names: tuple[str, ...]) -> None:
                 and latest[name][1]['conclusion'] == 'success', f'Required job did not pass: {name}')
 
 
-def check_source(*, source: str, target: str) -> dict[str, str]:
-    """Check ancestry, harness-only differences, and the four pinned inputs."""
+def check_source(*, source: str, target: str, allowed: set[str]) -> dict[str, str]:
+    """Check ancestry, that only the allowed files differ, and the four pinned inputs."""
     require(bool(re.fullmatch(r'[0-9a-f]{40}', source)) and bool(re.fullmatch(r'[0-9a-f]{40}', target)), 'Invalid source commit')
     subprocess.run(['git', 'merge-base', '--is-ancestor', source, target], check=True, timeout=30)
     changed = set(git('diff', '--no-renames', '--name-only', source, target).splitlines())
-    require(not changed - ALLOWED, f'Product files changed: {sorted(changed - ALLOWED)}')
+    require(not changed - allowed, f'Product files changed: {sorted(changed - allowed)}')
     workflow = git('show', f'{source}:{WORKFLOW}')
     pins = {}
     for name in PINS:
@@ -95,7 +98,7 @@ def component_selection(run_id: str, *, workflow_commit: str, current: bool = Fa
     require(run['head_branch'] == 'release-universal', 'Components must come from release-universal')
     require(run['status'] == 'completed' or (current and run['status'] == 'in_progress'), 'Component run is not completed')
     source = run['head_sha']
-    pins = check_source(source=source, target=workflow_commit)
+    pins = check_source(source=source, target=workflow_commit, allowed=ALLOWED | ASSEMBLY_ONLY)
     require_jobs(endpoint, JOBS)
     components = {}
     artifacts = pages(endpoint, resource='artifacts')
@@ -107,7 +110,9 @@ def component_selection(run_id: str, *, workflow_commit: str, current: bool = Fa
         require(str(binding['id']) == str(run_id) and binding['head_sha'] == source, f'Wrong artifact binding: {name}')
         require(isinstance(item['id'], int) and item['id'] > 0 and bool(re.fullmatch(r'sha256:[0-9a-f]{64}', item.get('digest') or '')), f'Invalid artifact identity: {name}')
         components[name] = {'id': item['id'], 'digest': item['digest']}
-    return {'schema': SCHEMA, 'product_source_commit': source, 'workflow_commit': workflow_commit,
+    # The app is assembled from, and ships the source of, the commit the workflow runs on.
+    return {'schema': SCHEMA, 'product_source_commit': workflow_commit, 'component_source_commit': source,
+            'workflow_commit': workflow_commit,
             'component_run_id': str(run_id), 'pins': pins, 'components': components}
 
 
@@ -122,11 +127,11 @@ def candidate_reuse(run_id: str, manifest_path: Path, head: str) -> None:
         expected = component_selection(manifest['component_run_id'], workflow_commit=run['head_sha'])
         require(all(manifest.get(key) == value for key, value in expected.items()),
                 'Candidate manifest does not match component provenance')
-        check_source(source=manifest['product_source_commit'], target=head)
+        check_source(source=manifest['product_source_commit'], target=head, allowed=ALLOWED)
     else:
         require(run['head_branch'] == 'release-universal', 'Legacy candidate must be from release-universal')
         require_jobs(endpoint, JOBS)
-        check_source(source=run['head_sha'], target=head)
+        check_source(source=run['head_sha'], target=head, allowed=ALLOWED)
     print(f'Validated candidate run {run_id}')
 
 

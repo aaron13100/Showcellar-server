@@ -6,9 +6,9 @@ let package = Package(
     name: "Showcellar",
     platforms: [.macOS(.v12)],
     products: [
-        .executable(name: "Showcellar", targets: ["Showcellar"])
+        .executable(name: "SlopTank", targets: ["SlopTank"])
     ],
     targets: [
-        .executableTarget(name: "Showcellar")
+        .executableTarget(name: "SlopTank")
     ]
 )
