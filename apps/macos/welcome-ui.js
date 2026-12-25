@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-12, 2026-11-14, 2026-11-15, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-12, 2026-11-14, 2026-11-15, 2026-12-24, 2026-12-25.
 /** PID-scoped native welcome-window actions used by the installed-app smoke. */
 ObjC.import("AppKit");
 ObjC.import("Foundation");
@@ -62,6 +62,27 @@ function run(argv) {
     }
 
     function delayBriefly() { delay(0.2); }
+    /**
+     * Look repeatedly until something is found or the time is up, then return null. A window or button can
+     * close between being listed and being read, so one failed look means "look again". If the last look
+     * also failed, nothing is known about the screen and its error is reported instead of "not there".
+     */
+    function pollFor(seconds, look) {
+        var until = now() + seconds * 1000;
+        var lastError = null;
+        while (now() < until) {
+            try {
+                var found = look();
+                if (found) return found;
+                lastError = null;
+            } catch (error) {
+                lastError = error;
+            }
+            delayBriefly();
+        }
+        if (lastError) throw lastError;
+        return null;
+    }
     function findWindow(title) {
         try {
             var windows = process.windows;
@@ -77,37 +98,34 @@ function run(argv) {
         return null;
     }
     function waitForWindow(title, seconds) {
-        var until = now() + seconds * 1000;
-        while (now() < until) {
-            var candidate = findWindow(title);
-            if (candidate) return candidate;
-            delayBriefly();
-        }
+        var found = pollFor(seconds, function () { return findWindow(title); });
+        if (found) return found;
         welcomeError("window_timeout", "Timed out waiting for owned-app window: " + title,
             "Inspect the app log and the runner's accessibility state.");
     }
-    function waitForButton(window, title, seconds) {
-        var until = now() + seconds * 1000;
-        while (now() < until) {
-            try {
-                var buttons = window.buttons;
-                for (var index = 0; index < buttons.length; index++) {
-                    var button = buttons[index];
-                    if (button.exists() && button.name() === title && button.enabled()) return button;
-                }
-                var descendants = window.entireContents();
-                for (var child = 0; child < descendants.length; child++) {
-                    var descendant = descendants[child];
-                    if (descendant.exists() && descendant.role() === "AXButton"
-                            && descendant.name() === title && descendant.enabled()) return descendant;
-                }
-            } catch (error) {
-                welcomeError("button_enumeration", "Could not enumerate or inspect buttons for target PID " +
-                    cfg.pid + ": " + String(error) + " (code " + nativeErrorCode(error) + ")",
-                "Inspect the target window's accessibility button list.", error);
+    function findButton(window, title) {
+        try {
+            var buttons = window.buttons;
+            for (var index = 0; index < buttons.length; index++) {
+                var button = buttons[index];
+                if (button.exists() && button.name() === title && button.enabled()) return button;
             }
-            delayBriefly();
+            var descendants = window.entireContents();
+            for (var child = 0; child < descendants.length; child++) {
+                var descendant = descendants[child];
+                if (descendant.exists() && descendant.role() === "AXButton"
+                        && descendant.name() === title && descendant.enabled()) return descendant;
+            }
+        } catch (error) {
+            welcomeError("button_enumeration", "Could not enumerate or inspect buttons for target PID " +
+                cfg.pid + ": " + String(error) + " (code " + nativeErrorCode(error) + ")",
+            "Inspect the target window's accessibility button list.", error);
         }
+        return null;
+    }
+    function waitForButton(window, title, seconds) {
+        var found = pollFor(seconds, function () { return findButton(window, title); });
+        if (found) return found;
         welcomeError("button_timeout", "Timed out waiting for button: " + title,
             "Inspect the target window's accessibility buttons.");
     }
@@ -194,13 +212,9 @@ function run(argv) {
 
     var welcomeTitle = "Welcome to Showcellar";
     if (cfg.action === "assert-no-welcome") {
-        var welcomeUntil = now() + 2000;
-        while (now() < welcomeUntil) {
-            if (findWindow(welcomeTitle)) {
-                welcomeError("welcome_reappeared", "Welcome window reappeared after profile initialization.",
-                    "Inspect the profile state and launcher startup path.");
-            }
-            delayBriefly();
+        if (pollFor(2, function () { return findWindow(welcomeTitle); })) {
+            welcomeError("welcome_reappeared", "Welcome window reappeared after profile initialization.",
+                "Inspect the profile state and launcher startup path.");
         }
         return;
     }
@@ -245,25 +259,20 @@ function run(argv) {
             waitForButton(panel, "Use This Folder", 15).click();
             chooserPhase = "waiting-for-selected-root-display";
             // The welcome remains present behind the modal. Its new location proves the selection completed.
-            var locationUntil = now() + 15 * 1000;
             var shown = [];
-            var selectedRootDisplayed = false;
-            while (now() < locationUntil) {
-                welcome = findWindow(welcomeTitle);
-                if (welcome) {
-                    try {
-                        shown = welcome.staticTexts().map(function (text) { return String(text.value()); });
-                    } catch (error) {
-                        welcomeError("location_inspection", "Could not inspect the selected data location for PID " +
-                            cfg.pid + ": " + String(error) + " (code " + nativeErrorCode(error) + ")",
-                        "Inspect the welcome window's accessibility text.", error);
-                    }
-                    selectedRootDisplayed = shown.some(function (value) { return value.indexOf(cfg.selectedRoot) !== -1; });
-                    if (selectedRootDisplayed) break;
+            welcome = pollFor(15, function () {
+                var candidate = findWindow(welcomeTitle);
+                if (!candidate) return null;
+                try {
+                    shown = candidate.staticTexts().map(function (text) { return String(text.value()); });
+                } catch (error) {
+                    welcomeError("location_inspection", "Could not inspect the selected data location for PID " +
+                        cfg.pid + ": " + String(error) + " (code " + nativeErrorCode(error) + ")",
+                    "Inspect the welcome window's accessibility text.", error);
                 }
-                delayBriefly();
-            }
-            if (!selectedRootDisplayed) {
+                return shown.some(function (value) { return value.indexOf(cfg.selectedRoot) !== -1; }) ? candidate : null;
+            });
+            if (!welcome) {
                 welcomeError("root_not_displayed", "Welcome window does not display the selected data root " +
                     cfg.selectedRoot + ": " + JSON.stringify(shown),
                 "Confirm the folder chooser applied the selected path.");
