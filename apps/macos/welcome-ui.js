@@ -406,6 +406,7 @@ function inspectDialog(title, helper, bundleID, events, poll, showMenu, controls
     var first;
     try {
         first = poll(20, function () { return dialogs()[0]; });
+        if (first) delay(1); // Let the alert finish its opening animation before capture.
     } finally {
         screenshot("dialog-" + (first ? first.pid : "missing-" + $.NSProcessInfo.processInfo.processIdentifier));
     }
@@ -422,13 +423,16 @@ function inspectDialog(title, helper, bundleID, events, poll, showMenu, controls
         var addresses = win.entireContents().filter(function (label) {
             return label.role() === "AXStaticText" && /^https?:/.test(label.value());
         });
-        if (addresses.length && again.owner.frontmost()) {
+        if (addresses.length) {
             var address = addresses[0].value();
-            addresses[0].click();
-            events.keystroke("a", { using: ["command down"] });
-            events.keystroke("c", { using: ["command down"] });
             function matches() { return ObjC.unwrap($.NSPasteboard.generalPasteboard.stringForType($.NSPasteboardTypeString)) === address; }
-            result.selectionCopied = Boolean(poll(2, matches));
+            $.NSPasteboard.generalPasteboard.clearContents;
+            addresses[0].click();
+            if (poll(2, function () { return again.owner.frontmost(); })) {
+                events.keystroke("a", { using: ["command down"] });
+                events.keystroke("c", { using: ["command down"] });
+                result.selectionCopied = Boolean(poll(2, matches));
+            }
             $.NSPasteboard.generalPasteboard.clearContents;
             var copy = win.buttons().filter(function (button) { return /^Copy/.test(button.name()); })[0];
             if (copy) {
