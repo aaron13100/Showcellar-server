@@ -555,17 +555,27 @@ def open_download(app: Path, work: Path, deadline: Deadline) -> None:
         tell application "System Events"
             repeat 180 times
                 if exists process "CoreServicesUIAgent" then
-                    repeat with thePanel in windows of process "CoreServicesUIAgent"
+                    set panels to get windows of process "CoreServicesUIAgent"
+                    repeat with panelRef in panels
                         set matchesDownload to false
                         set openButton to missing value
-                        repeat with uiPart in (entire contents of thePanel)
-                            if role of uiPart is "AXStaticText" then
-                                set messageText to value of uiPart as text
-                                if messageText contains "Showcellar" and messageText contains "downloaded from the Internet" then set matchesDownload to true
-                            else if role of uiPart is "AXButton" and name of uiPart is "Open" then
-                                set openButton to contents of uiPart
-                            end if
-                        end repeat
+                        try
+                            -- The verification progress window can disappear during enumeration.
+                            set thePanel to contents of panelRef
+                            set controlsList to get entire contents of thePanel
+                            repeat with uiRef in controlsList
+                                set uiPart to contents of uiRef
+                                if role of uiPart is "AXStaticText" then
+                                    set messageText to value of uiPart as text
+                                    if messageText contains "Showcellar" and messageText contains "downloaded from the Internet" then set matchesDownload to true
+                                else if role of uiPart is "AXButton" and name of uiPart is "Open" then
+                                    set openButton to uiPart
+                                end if
+                            end repeat
+                        on error reason number codeNumber
+                            if codeNumber is not -1728 and codeNumber is not -1719 then error reason number codeNumber
+                            set matchesDownload to false
+                        end try
                         if matchesDownload and openButton is not missing value then
                             do shell script "/usr/sbin/screencapture -x " & quoted form of capturePath
                             click openButton
