@@ -573,7 +573,6 @@ def open_download(app: Path, work: Path, deadline: Deadline) -> None:
                         end if
                     end repeat
                 end if
-                if exists (first process whose bundle identifier is "org.sloptank.desktop") then return "Already open"
                 delay 0.5
             end repeat
             error "No matching Showcellar download confirmation"
@@ -613,7 +612,7 @@ def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) 
                       "-e", "delay 0.1", "-e", "end repeat", "-e", "end tell", "-e", "return false"],
                      "Wait for disk image window", deadline, timeout=15, check=False)
         print(f"Finder window ({appearance}): {finder.stdout} {finder.stderr}")
-        run(["/usr/sbin/screencapture", "-x", str(work / f"finder-{appearance}.png")],
+        run(["/usr/sbin/screencapture", "-x", "-T", "2", str(work / f"finder-{appearance}.png")],
             "Capture Finder", deadline, check=False)
     mark = f"0081;{int(time.time()):x};Safari;"
     run(["/usr/bin/xattr", "-w", "com.apple.quarantine", mark, str(app)], "Mark downloaded copy", deadline)
