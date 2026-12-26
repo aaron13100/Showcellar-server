@@ -602,6 +602,17 @@ def open_download(app: Path, work: Path, deadline: Deadline) -> None:
                 opener.kill()
 
 
+def opened_copy(installed: Path, matches: list[list[Any]]) -> tuple[int, Path]:
+    """The quarantined app can run from a temporary App Translocation mount."""
+    if len(matches) != 1:
+        raise SmokeError(f"Expected one running Showcellar app, got {matches!r}")
+    pid, path = matches[0]
+    bundle = Path(path)
+    if bundle != installed and not bundle.match(f"/private/var/folders/*/*/T/AppTranslocation/*/d/{APP_NAME}"):
+        raise SmokeError(f"Unexpected Showcellar bundle location: {bundle}")
+    return pid, bundle
+
+
 def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) -> None:
     """Observe LaunchServices before the executable-based checks can activate the app."""
     if not runner_environment.in_github_macos():
@@ -632,17 +643,31 @@ def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) 
         raise SmokeError(f"Unexpected quarantine readback: {readback.stdout!r}")
     try:
         open_download(app, work, deadline)
+        lookup = """
+        ObjC.import("AppKit");
+        var apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("org.sloptank.desktop");
+        var matches = [];
+        for (var i = 0; i < apps.count; i++) {
+            var item = apps.objectAtIndex(i);
+            matches.push([item.processIdentifier, ObjC.unwrap(item.bundleURL.path)]);
+        }
+        JSON.stringify(matches);
+        """
         until = min(deadline.at, time.monotonic() + 60)
         while time.monotonic() < until:
-            for row in bundle_processes(app, deadline):
-                if row["command"].startswith(str(app / "Contents/MacOS/SlopTank")):
-                    run_welcome_ui(row["pid"], app, work, "inspect-welcome", work, deadline)
-                    while bundle_processes(app, deadline):
-                        if time.monotonic() >= until:
-                            raise SmokeError(f"Processes after Quit: {bundle_processes(app, deadline)}")
-                        time.sleep(POLL_SECONDS)
-                    write_json(work / "welcome-quit.json", {"remaining": []})
-                    return
+            running = run(["/usr/bin/osascript", "-l", "JavaScript", "-e", lookup],
+                          "Identify the downloaded app in AppKit", deadline)
+            matches = json.loads(running.stdout)
+            if matches:
+                write_json(work / "opened-app.json", {"running": matches})
+                pid, bundle = opened_copy(app, matches)
+                run_welcome_ui(pid, bundle, work, "inspect-welcome", work, deadline)
+                while bundle_processes(bundle, deadline):
+                    if time.monotonic() >= until:
+                        raise SmokeError(f"Processes after Quit: {bundle_processes(bundle, deadline)}")
+                    time.sleep(POLL_SECONDS)
+                write_json(work / "welcome-quit.json", {"remaining": []})
+                return
             time.sleep(POLL_SECONDS)
         raise SmokeError("LaunchServices did not start the installed copy.")
     except Exception:
