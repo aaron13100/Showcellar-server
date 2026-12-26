@@ -1,4 +1,4 @@
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-11, 2026-11-12, 2026-11-13, 2026-11-14, 2026-11-15, 2026-12-21, 2026-12-24, 2026-12-25.
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-26.
 name: Universal Mac artifact
 
 on:
@@ -256,6 +256,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Record guest policy before opening the image
+        run: /usr/sbin/spctl --status
       - name: Validate signed-distribution inputs
         env:
           REUSE_RUN_ID: ${{ inputs.reuse_run_id }}

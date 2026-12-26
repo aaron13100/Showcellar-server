@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-11, 2026-11-12, 2026-11-13, 2026-11-14, 2026-11-15, 2026-12-21, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-26.
 """Run backend API checks and optional GUI acceptance against a Showcellar DMG.
 
 Usage: python3 apps/macos/smoke-installed-app.py --dmg Showcellar.dmg \
@@ -36,7 +36,7 @@ from typing import Any
 
 
 import runner_environment
-from owned_app_processes import launch_app, quit_app, server_child, stop_owned_processes
+from owned_app_processes import bundle_processes, launch_app, quit_app, server_child, stop_owned_processes
 from smoke_deadline import POLL_SECONDS, Deadline, SmokeError, run
 from smoke_server_api import api, json_api
 from playback_retention import capture_playback_state, verify_playback_state
@@ -537,6 +537,63 @@ def run_gui_acceptance(source_app: Path, copied_app: Path, work: Path, media_dir
     return journeys
 
 
+def client_product(info: dict[str, Any]) -> str:
+    """Check the exact public identity consumed by official clients."""
+    name = info.get("ProductName")
+    if name != "Jellyfin Server":
+        raise SmokeError(f"Unexpected ProductName after setup: {name!r}")
+    return name
+
+
+def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) -> None:
+    """Observe LaunchServices before the executable-based checks can activate the app."""
+    if not runner_environment.in_github_macos():
+        raise SmokeError("First open is restricted to the disposable macOS guest.")
+    policy = shutil.which("syspolicy_check")
+    if policy:
+        result = run([policy, "distribution", str(app)], "Check distribution", deadline, timeout=120, check=False)
+        write_json(work / "distribution-policy.json", {"exit": result.returncode, "output": result.stdout + result.stderr})
+    for appearance in ("dark", "light"):
+        setting = "true" if appearance == "dark" else "false"
+        mode = run(["/usr/bin/osascript", "-e", 'tell application "System Events" to tell appearance preferences to set dark mode to ' + setting],
+                   "Set guest appearance", deadline, check=False)
+        if mode.returncode:
+            print(f"Appearance change failed: {mode.stderr}", file=sys.stderr)
+        run(["/usr/bin/open", str(volume)], "Show mounted image in Finder", deadline)
+        finder = run(["/usr/bin/osascript", "-e", 'tell application "System Events" to tell process "Finder"',
+                      "-e", "repeat 50 times", "-e", 'if exists window "Showcellar" then return true',
+                      "-e", "delay 0.1", "-e", "end repeat", "-e", "end tell", "-e", "return false"],
+                     "Wait for disk image window", deadline, timeout=15, check=False)
+        print(f"Finder window ({appearance}): {finder.stdout} {finder.stderr}")
+        run(["/usr/sbin/screencapture", "-x", str(work / f"finder-{appearance}.png")],
+            "Capture Finder", deadline, check=False)
+    mark = f"0081;{int(time.time()):x};Safari;"
+    run(["/usr/bin/xattr", "-w", "com.apple.quarantine", mark, str(app)], "Mark downloaded copy", deadline)
+    readback = run(["/usr/bin/xattr", "-p", "com.apple.quarantine", str(app)], "Read quarantine", deadline)
+    write_json(work / "quarantine.json", {"mark": readback.stdout.strip(), "app": str(app)})
+    if readback.stdout.strip() != mark:
+        raise SmokeError(f"Unexpected quarantine readback: {readback.stdout!r}")
+    try:
+        run(["/usr/bin/open", str(app)], "Open quarantined app via LaunchServices", deadline, timeout=60)
+        until = min(deadline.at, time.monotonic() + 60)
+        while time.monotonic() < until:
+            for row in bundle_processes(app, deadline):
+                if row["command"].startswith(str(app / "Contents/MacOS/SlopTank")):
+                    run_welcome_ui(row["pid"], app, work, "inspect-welcome", work, deadline)
+                    while bundle_processes(app, deadline):
+                        if time.monotonic() >= until:
+                            raise SmokeError(f"Processes after Quit: {bundle_processes(app, deadline)}")
+                        time.sleep(POLL_SECONDS)
+                    write_json(work / "welcome-quit.json", {"remaining": []})
+                    return
+            time.sleep(POLL_SECONDS)
+        raise SmokeError("LaunchServices did not start the installed copy.")
+    except Exception:
+        run(["/usr/sbin/screencapture", "-x", str(work / "first-open-failure.png")],
+            "Capture first-open failure", deadline, check=False)
+        raise
+
+
 def log_tail(path: Path, limit: int = 20000) -> str:
     if not path.is_file():
         return ""
@@ -649,6 +706,8 @@ def main() -> int:
             receipt["coverage"].append("signed-older-build-upgrade")
         copied_app = apps / APP_NAME
         run(["/usr/bin/ditto", str(source_app), str(copied_app)], "Copy app to isolated Applications", operations, timeout=480)
+        if args.gui_acceptance and args.require_notarized:
+            inspect_first_open(mounted, copied_app, work, operations)
         executable = copied_app / "Contents/MacOS/SlopTank"
         ffmpeg = copied_app / "Contents/Resources/ffmpeg/ffmpeg"
         ffprobe = copied_app / "Contents/Resources/ffmpeg/ffprobe"
@@ -756,6 +815,8 @@ def main() -> int:
 
         process = launch_app(executable, environment, app_log)
         receipt["app_pid"] = process.pid
+        if args.gui_acceptance and args.require_notarized:
+            run_welcome_ui(process.pid, copied_app, home, "inspect-status", work, operations)
         child = server_child(process.pid, copied_app, data_path, expected_rid, operations)
         receipt["server_process"] = child
         info = public_info(base, operations, process)
@@ -844,6 +905,23 @@ def main() -> int:
             raise SmokeError(f"Server identity changed on relaunch: {info.get('Id')!r} -> {relaunched.get('Id')!r}")
         if relaunched.get("StartupWizardCompleted") is not True:
             raise SmokeError(f"Startup wizard is not complete after relaunch: {relaunched!r}")
+        receipt["ProductName"] = client_product(relaunched)
+        if args.gui_acceptance and args.require_notarized:
+            run_welcome_ui(process.pid, copied_app, home, "inspect-ready", work, operations)
+            process.kill()
+            process.wait(timeout=operations.timeout(30, "Force Quit"))
+            receipt["force_quit"] = {"pid": process.pid, "exit": process.returncode}
+            until = min(operations.at, time.monotonic() + 60)
+            while bundle_processes(copied_app, operations):
+                if time.monotonic() >= until:
+                    raise SmokeError(f"Bundle still running after Force Quit: {bundle_processes(copied_app, operations)}")
+                time.sleep(POLL_SECONDS)
+            process = launch_app(executable, environment, app_log)
+            child = server_child(process.pid, copied_app, data_path, expected_rid, operations)
+            reopened = public_info(base, operations, process)
+            if reopened.get("Id") != info["Id"] or reopened.get("StartupWizardCompleted") is not True:
+                raise SmokeError(f"Force Quit changed the server identity or setup: {reopened!r}")
+            receipt["force_quit"].update({"reopened_pid": process.pid, "server_id": reopened["Id"]})
         new_token, new_user_id = authenticate(base, operations)
         retained_query = urllib.parse.urlencode({"Recursive": "true", "IncludeItemTypes": "Movie", "Fields": "Path"})
         retained = json_api(base, "GET", "/Items?" + retained_query, operations, token=new_token).get("Items", [])

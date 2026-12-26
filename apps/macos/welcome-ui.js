@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-12, 2026-11-14, 2026-11-15, 2026-12-24, 2026-12-25.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-26.
 /** PID-scoped native welcome-window actions used by the installed-app smoke. */
 ObjC.import("AppKit");
 ObjC.import("Foundation");
@@ -211,6 +211,10 @@ function run(argv) {
     }
 
     var welcomeTitle = "Welcome to Showcellar";
+    if (cfg.action.indexOf("inspect-") === 0) {
+        inspectGuest(cfg, process, app, systemEvents, pollFor, waitForWindow);
+        return;
+    }
     if (cfg.action === "assert-no-welcome") {
         if (pollFor(2, function () { return findWindow(welcomeTitle); })) {
             welcomeError("welcome_reappeared", "Welcome window reappeared after profile initialization.",
@@ -283,4 +287,148 @@ function run(argv) {
         }
     }
     waitForButton(welcome, "Start Showcellar", 10).click();
+}
+
+/** Record visible controls before any activation, only on the disposable runner. */
+function inspectGuest(cfg, process, app, events, poll, waitWindow) {
+    var env = $.NSProcessInfo.processInfo.environment;
+    if (ObjC.unwrap(env.objectForKey("GITHUB_ACTIONS")) !== "true" || ObjC.unwrap(env.objectForKey("RUNNER_OS")) !== "macOS") {
+        welcomeError("guest_only", "Native observations require a GitHub macOS guest.", "Run installed-smoke.");
+    }
+    var folder = cfg.diagnosticsPath.slice(0, cfg.diagnosticsPath.lastIndexOf("/") + 1);
+    var observations = { pid: cfg.pid, errors: [] };
+    function record(name, observe) {
+        try {
+            observations[name] = observe();
+        } catch (error) {
+            observations.errors.push({ step: name, message: String(error), code: nativeErrorCode(error) });
+        }
+        var text = $.NSString.alloc.initWithUTF8String(JSON.stringify(observations, null, 2));
+        if (!text.writeToFileAtomicallyEncodingError(folder + cfg.action + ".json", true, $.NSUTF8StringEncoding, null)) {
+            welcomeError("write_failed", "Could not write " + cfg.action, "Check guest output permissions.");
+        }
+    }
+    function screenshot(name) {
+        record(name + "-capture", function () {
+            var task = $.NSTask.alloc.init;
+            task.launchPath = "/usr/sbin/screencapture";
+            task.arguments = ["-x", folder + name + ".png"];
+            task.launch;
+            task.waitUntilExit;
+            return task.terminationStatus;
+        });
+    }
+    function controls(target) {
+        return target.entireContents().map(function (node) {
+            var role = node.role();
+            return { role: role, name: node.name(), text: role === "AXStaticText" ? node.value() : null };
+        });
+    }
+    if (cfg.action === "inspect-status") {
+        record("status", function () {
+            var status = waitWindow("Showcellar", 15);
+            screenshot("status");
+            return controls(status);
+        });
+        return;
+    }
+    var welcome = cfg.action === "inspect-welcome";
+    if (welcome) {
+        var window = waitWindow("Welcome to Showcellar", 30);
+        record("frontmost", function () { return process.frontmost(); });
+        screenshot("welcome");
+        record("welcome", function () { return controls(window); });
+    }
+    function showMenu(label) {
+        var bars = process.menuBars();
+        var icon = bars[bars.length - 1].menuBarItems[0];
+        observations.icon = { name: icon.name(), description: icon.description(), position: icon.position() };
+        icon.click();
+        var menu = poll(5, function () { return icon.menus.length && icon.menus[0]; });
+        if (label) screenshot(label);
+        return menu.menuItems();
+    }
+    function inspectMenu(label) {
+        record(label, function () {
+            var items = showMenu(label);
+            var rows = items.map(function (item) { return { title: item.name(), enabled: item.enabled() }; });
+            events.keyCode(53);
+            return rows;
+        });
+    }
+    inspectMenu(welcome ? "menu-stopped" : "menu-ready");
+    if (!welcome) {
+        record("appearance", function () { events.appearancePreferences.darkMode = true; return events.appearancePreferences.darkMode(); });
+        inspectMenu("menu-dark");
+    }
+    var helper = cfg.bundle + "/Contents/Helpers/MenuExtension.app";
+    var info = $.NSDictionary.dictionaryWithContentsOfFile(helper + "/Contents/Info.plist");
+    var manifest = ObjC.deepUnwrap(info);
+    if (manifest && manifest.SlopTankMenuItems) {
+        var entries = manifest.SlopTankMenuItems;
+        entries.forEach(function (entry, index) {
+            if (Boolean(entry.needsServer) === !welcome) {
+                record("dialog-" + index, function () {
+                    return inspectDialog(entry.title, helper, events, poll, showMenu, controls, screenshot);
+                });
+            }
+        });
+    }
+    if (welcome) {
+        app.terminate;
+        if (!poll(15, function () { return !process.exists(); })) {
+            welcomeError("quit_timeout", "Welcome app did not quit.", "Inspect the guest screen.");
+        }
+    }
+}
+
+/** Exercise only entries declared by the installed bundle and inspect its own helper windows. */
+function inspectDialog(title, helper, events, poll, showMenu, controls, screenshot) {
+    function choose() {
+        var item = showMenu().filter(function (row) { return row.name() === title; })[0];
+        if (!item || !item.enabled()) welcomeError("missing_item", title, "Inspect menu state.");
+        item.click();
+    }
+    function dialogs() {
+        var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+        var found = [];
+        for (var i = 0; i < apps.count; i++) {
+            var candidate = apps.objectAtIndex(i);
+            if (!candidate.bundleURL || candidate.bundleURL.isNil() || ObjC.unwrap(candidate.bundleURL.path) !== helper) continue;
+            var pid = candidate.processIdentifier;
+            var owner = events.processes.whose({ unixId: pid })[0];
+            if (owner.exists() && owner.windows.length) found.push({ pid: pid, owner: owner });
+        }
+        return found;
+    }
+    choose();
+    var first = poll(20, function () { return dialogs()[0]; });
+    if (!first) welcomeError("no_dialog", title, "Inspect helper startup.");
+    var result = { title: title, frontmost: first.owner.frontmost(), controls: controls(first.owner.windows[0]) };
+    screenshot("dialog-" + first.pid);
+    choose();
+    var again = poll(20, function () {
+        var visible = dialogs();
+        return visible.length === 1 && visible[0].pid !== first.pid && visible[0];
+    });
+    result.oneReplacement = Boolean(again);
+    if (again) {
+        var win = again.owner.windows[0];
+        var addresses = win.staticTexts().filter(function (label) { return /^https?:/.test(label.value()); });
+        if (addresses.length && again.owner.frontmost()) {
+            var address = addresses[0].value();
+            addresses[0].click();
+            events.keystroke("a", { using: ["command down"] });
+            events.keystroke("c", { using: ["command down"] });
+            function matches() { return ObjC.unwrap($.NSPasteboard.generalPasteboard.stringForType($.NSPasteboardTypeString)) === address; }
+            result.selectionCopied = Boolean(poll(2, matches));
+            $.NSPasteboard.generalPasteboard.clearContents;
+            var copy = win.buttons().filter(function (button) { return /^Copy/.test(button.name()); })[0];
+            if (copy) {
+                copy.click();
+                result.buttonCopied = Boolean(poll(5, matches));
+            }
+        }
+    }
+    return result;
 }
