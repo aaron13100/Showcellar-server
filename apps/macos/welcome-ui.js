@@ -369,7 +369,7 @@ function inspectGuest(cfg, process, app, events, poll, waitWindow) {
         entries.forEach(function (entry, index) {
             if (Boolean(entry.needsServer) === !welcome) {
                 record("dialog-" + index, function () {
-                    return inspectDialog(entry.title, helper, events, poll, showMenu, controls, screenshot);
+                    return inspectDialog(entry.title, helper, manifest.CFBundleIdentifier, events, poll, showMenu, controls, screenshot);
                 });
             }
         });
@@ -383,29 +383,34 @@ function inspectGuest(cfg, process, app, events, poll, waitWindow) {
 }
 
 /** Exercise only entries declared by the installed bundle and inspect its own helper windows. */
-function inspectDialog(title, helper, events, poll, showMenu, controls, screenshot) {
+function inspectDialog(title, helper, bundleID, events, poll, showMenu, controls, screenshot) {
     function choose() {
         var item = showMenu().filter(function (row) { return row.name() === title; })[0];
         if (!item || !item.enabled()) welcomeError("missing_item", title, "Inspect menu state.");
         item.click();
     }
     function dialogs() {
-        var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+        var owners = events.processes.whose({ bundleIdentifier: bundleID })();
         var found = [];
-        for (var i = 0; i < apps.count; i++) {
-            var candidate = apps.objectAtIndex(i);
-            if (!candidate.bundleURL || candidate.bundleURL.isNil() || ObjC.unwrap(candidate.bundleURL.path) !== helper) continue;
-            var pid = candidate.processIdentifier;
-            var owner = events.processes.whose({ unixId: pid })[0];
-            if (owner.exists() && owner.windows.length) found.push({ pid: pid, owner: owner });
+        for (var i = 0; i < owners.length; i++) {
+            var owner = owners[i];
+            var pid = owner.unixId();
+            var candidate = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+            if (ObjC.unwrap(candidate.bundleURL.path) === helper && owner.windows.length) {
+                found.push({ pid: pid, owner: owner });
+            }
         }
         return found;
     }
     choose();
-    var first = poll(20, function () { return dialogs()[0]; });
+    var first;
+    try {
+        first = poll(20, function () { return dialogs()[0]; });
+    } finally {
+        screenshot("dialog-" + (first ? first.pid : "missing-" + $.NSProcessInfo.processInfo.processIdentifier));
+    }
     if (!first) welcomeError("no_dialog", title, "Inspect helper startup.");
     var result = { title: title, frontmost: first.owner.frontmost(), controls: controls(first.owner.windows[0]) };
-    screenshot("dialog-" + first.pid);
     choose();
     var again = poll(20, function () {
         var visible = dialogs();
@@ -414,7 +419,9 @@ function inspectDialog(title, helper, events, poll, showMenu, controls, screensh
     result.oneReplacement = Boolean(again);
     if (again) {
         var win = again.owner.windows[0];
-        var addresses = win.staticTexts().filter(function (label) { return /^https?:/.test(label.value()); });
+        var addresses = win.entireContents().filter(function (label) {
+            return label.role() === "AXStaticText" && /^https?:/.test(label.value());
+        });
         if (addresses.length && again.owner.frontmost()) {
             var address = addresses[0].value();
             addresses[0].click();
