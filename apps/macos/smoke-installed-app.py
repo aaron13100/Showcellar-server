@@ -545,6 +545,54 @@ def client_product(info: dict[str, Any]) -> str:
     return name
 
 
+def open_download(app: Path, work: Path, deadline: Deadline) -> None:
+    """Respond only to the ordinary download confirmation for this app on the guest."""
+    if not runner_environment.in_github_macos():
+        raise SmokeError("Download confirmation is restricted to the disposable macOS guest.")
+    confirm = """
+    on run argv
+        set capturePath to item 1 of argv
+        tell application "System Events"
+            repeat 180 times
+                if exists process "CoreServicesUIAgent" then
+                    repeat with thePanel in windows of process "CoreServicesUIAgent"
+                        set matchesDownload to false
+                        set openButton to missing value
+                        repeat with uiPart in (entire contents of thePanel)
+                            if role of uiPart is "AXStaticText" then
+                                set messageText to value of uiPart as text
+                                if messageText contains "Showcellar" and messageText contains "downloaded from the Internet" then set matchesDownload to true
+                            else if role of uiPart is "AXButton" and name of uiPart is "Open" then
+                                set openButton to contents of uiPart
+                            end if
+                        end repeat
+                        if matchesDownload and openButton is not missing value then
+                            do shell script "/usr/sbin/screencapture -x " & quoted form of capturePath
+                            click openButton
+                            return "Chose Open in the Showcellar download confirmation"
+                        end if
+                    end repeat
+                end if
+                if exists (first process whose bundle identifier is "org.sloptank.desktop") then return "Already open"
+                delay 0.5
+            end repeat
+            error "No matching Showcellar download confirmation"
+        end tell
+    end run
+    """
+    with subprocess.Popen(["/usr/bin/open", str(app)]) as opener:
+        try:
+            confirmation = run(["/usr/bin/osascript", "-e", confirm, str(work / "download-prompt.png")],
+                               "Observe Showcellar download confirmation", deadline, timeout=110)
+            print(confirmation.stdout)
+            status = opener.wait(timeout=deadline.timeout(60, "Finish opening the downloaded copy"))
+            if status:
+                raise SmokeError(f"LaunchServices exited {status} opening the downloaded copy.")
+        finally:
+            if opener.poll() is None:
+                opener.kill()
+
+
 def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) -> None:
     """Observe LaunchServices before the executable-based checks can activate the app."""
     if not runner_environment.in_github_macos():
@@ -574,7 +622,7 @@ def inspect_first_open(volume: Path, app: Path, work: Path, deadline: Deadline) 
     if readback.stdout.strip() != mark:
         raise SmokeError(f"Unexpected quarantine readback: {readback.stdout!r}")
     try:
-        run(["/usr/bin/open", str(app)], "Open quarantined app via LaunchServices", deadline, timeout=60)
+        open_download(app, work, deadline)
         until = min(deadline.at, time.monotonic() + 60)
         while time.monotonic() < until:
             for row in bundle_processes(app, deadline):
