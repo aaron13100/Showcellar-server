@@ -1,0 +1,114 @@
+SlopTank modification notice: added or changed by SlopTank on 2026-12-26.
+
+--- a/build
++++ b/build
+@@ -82,3 +82,3 @@
+
+-for dep in ${container_cmd} make mmv; do
++for dep in ${container_cmd} make; do
+     command -v "${dep}" &>/dev/null || { echo "The command '${dep}' is required."; exit 1; }
+@@ -102,5 +102,5 @@
+ ${container_cmd} build . -t "${image_name}"
+-# Build the APKs and copy out to ${package_temporary_dir}
++# Build the packages and copy out to ${package_temporary_dir}
+ ${container_cmd} run --rm -e "RELEASE=${release}" -v "${package_temporary_dir}:/dist" "${image_name}"
+-# If no 3rd parameter was specified, move APKs to parent directory
++# If no 3rd parameter was specified, copy outputs to parent directory
+ if [[ -z ${3} ]]; then
+@@ -110,4 +110,3 @@
+ fi
+-mkdir "${path}" &>/dev/null || true
+-mmv "${package_temporary_dir}/deb/*.deb" "${path}/#1.deb"
+-mmv "${package_temporary_dir}/deb/*_${arch}.*" "${path}/#1-${cli_release}_${arch}.#2"
++mkdir -p "${path}"
++cp -a "${package_temporary_dir}/." "${path}/"
+--- a/debian/control
++++ b/debian/control
+@@ -37,4 +37,2 @@
+  libx265-dev,
+-# --enable-libzvbi
+- libzvbi-dev,
+ # --enable-cuda-llvm
+--- a/debian/rules
++++ b/debian/rules
+@@ -51 +50,0 @@
+-	--enable-libfdk-aac \
+--- a/docker-build.sh
++++ b/docker-build.sh
+@@ -28,2 +28,4 @@
+
++    mkdir -p "$ARTIFACT_DIR/sources"
++
+     # ICONV
+@@ -200,3 +202,3 @@
+     # autotools: relax autoconf requirement to 2.69
+-    wget -q -O - https://github.com/xiph/theora/commit/3ae2669.patch | git apply
++    wget -q -O - https://github.com/xiph/theora/commit/3ae2669.patch | tee "$ARTIFACT_DIR/sources/3ae2669.patch" | git apply
+     ./autogen.sh
+@@ -310,19 +312,12 @@
+
+-    # FDK-AAC-STRIPPED
+-    pushd ${SOURCE_DIR}
+-    mkdir fdk-aac-stripped
+-    pushd fdk-aac-stripped
+-    fdk_aac_ver="stripped5"
+-    fdk_aac_link="https://gitlab.freedesktop.org/wtaymans/fdk-aac-stripped/-/archive/${fdk_aac_ver}/fdk-aac-stripped-${fdk_aac_ver}.tar.gz"
+-    wget ${fdk_aac_link} -O fdk-aac-stripped.tar.gz
+-    tar xaf fdk-aac-stripped.tar.gz
+-    pushd fdk-aac-stripped-${fdk_aac_ver}
++    # Use the same subtitle-only zvbi as the macOS packages.
++    pushd "${SOURCE_DIR}/zvbi"
+     ./autogen.sh
+-    ./configure \
+-        --disable-{static,silent-rules} \
+-        --prefix=${TARGET_DIR} CFLAGS="-O3 -DNDEBUG" CXXFLAGS="-O3 -DNDEBUG" ${CROSS_OPT}
+-    make -j$(nproc) && make install && make install DESTDIR=${SOURCE_DIR}/fdk-aac-stripped
+-    echo "fdk-aac-stripped${TARGET_DIR}/lib/libfdk-aac.so* usr/lib/jellyfin-ffmpeg/lib" >> ${DPKG_INSTALL_LIST}
+-    popd
+-    popd
++    ./configure ${CROSS_OPT} --prefix="${TARGET_DIR}" --enable-shared --disable-static \
++        --without-doxygen --without-x --disable-dvb --disable-bktr --disable-nls --disable-proxy
++    make -C src -j"$(nproc)"
++    make -C src install
++    make SUBDIRS=. install
++    cp -a "${TARGET_DIR}"/lib/libzvbi.so* .
++    echo "zvbi/libzvbi.so* usr/lib/jellyfin-ffmpeg/lib" >> "${DPKG_INSTALL_LIST}"
+     popd
+@@ -615,7 +610,7 @@
+     # Fix build in gcc 13
+-    wget -q -O - https://github.com/Intel-Media-SDK/MediaSDK/commit/8fb9f5f.patch | git apply
++    wget -q -O - https://github.com/Intel-Media-SDK/MediaSDK/commit/8fb9f5f.patch | tee "$ARTIFACT_DIR/sources/8fb9f5f.patch" | git apply
+     # Fix ADI issue with VPL patch
+-    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/e025c82.patch | git apply
++    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/e025c82.patch | tee "$ARTIFACT_DIR/sources/e025c82.patch" | git apply
+     # Fix missing entries in PicStruct validation with VPL patch
+-    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/c7eb030.patch | git apply
++    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/c7eb030.patch | tee "$ARTIFACT_DIR/sources/c7eb030.patch" | git apply
+     sed -i 's|MFX_PLUGINS_CONF_DIR "/plugins.cfg"|"/usr/lib/jellyfin-ffmpeg/lib/mfx/plugins.cfg"|g' api/mfx_dispatch/linux/mfxloader.cpp
+@@ -663,3 +658,3 @@
+     # Fix missing entries in PicStruct validation
+-    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/c7eb030.patch | git apply
++    wget -q -O - https://github.com/intel/vpl-gpu-rt/commit/c7eb030.patch | tee "$ARTIFACT_DIR/sources/c7eb030.patch" | git apply
+     mkdir build && pushd build
+@@ -685,5 +680,5 @@
+     # Enable VC1 decode on DG2 (note that MTL+ is not supported)
+-    wget -q -O - https://github.com/intel/media-driver/commit/e47702f.patch | git apply
++    wget -q -O - https://github.com/intel/media-driver/commit/e47702f.patch | tee "$ARTIFACT_DIR/sources/e47702f.patch" | git apply
+     # Fix use-after-free when DestroyContext races StatusCheck (MTL+ only)
+-    wget -q -O - https://github.com/intel/media-driver/commit/576fd26.patch | git apply
++    wget -q -O - https://github.com/intel/media-driver/commit/576fd26.patch | tee "$ARTIFACT_DIR/sources/576fd26.patch" | git apply
+     mkdir build && pushd build
+@@ -808,2 +803,13 @@
+
++# Keep each original archive and Git tree, including submodules and
++# shaderc's nested checkouts. Preserve paths for reconstructing the tree.
++sources="$ARTIFACT_DIR/sources"
++cp */*.tar.gz "$sources/"
++find . -name .git -prune -printf '%h\n' > "$sources/checkouts.txt"
++while read -r repo; do
++    mkdir -p "$sources/$(dirname "$repo")"
++    git -C "$repo" archive --format=tar.gz --prefix="$repo/" HEAD > "$sources/$repo.tar.gz"
++    git -C "$repo" rev-parse HEAD >> "$sources/revisions.txt"
++done < "$sources/checkouts.txt"
++
+ # Install dependencies and build the deb
