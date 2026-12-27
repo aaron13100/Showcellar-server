@@ -282,6 +282,12 @@ async function main() {
         const api = createApi(config.baseUrl);
         const session = await api.authenticate(config.adminName, config.adminPassword);
         receipt.adminUserId = session.User && session.User.Id;
+        if (config.checkFfmpegHealth) {
+            const health = await api.call('GET', '/System/Health/Deep');
+            receipt.ffmpegHealth = health.Checks.find(check => check.Name === 'ffmpeg');
+            assert.equal(receipt.ffmpegHealth?.State, 'ok', JSON.stringify(receipt.ffmpegHealth));
+            assert.equal(receipt.ffmpegHealth.Code, 'ok');
+        }
         const item = await waitForLibraryItem(api, libraryId, config.mediaPath);
         receipt.itemId = item.Id;
         receipt.itemName = item.Name;
