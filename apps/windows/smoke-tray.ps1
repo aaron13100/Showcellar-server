@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @'
+using System;
 using System.Runtime.InteropServices;
 public static class SmokeDesktop
 {
