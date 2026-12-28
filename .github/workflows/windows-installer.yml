@@ -1,0 +1,171 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-28.
+name: Windows installer
+
+on:
+  push:
+    branches: ['ci/windows-installer/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WEB_REF: 75cb5cfe4ba0af4cca166274778a313454916b19
+  RELEASE_VERSION: '0.2.1'
+  FFMPEG_RUN_ID: '52105807894'
+
+jobs:
+  package:
+    name: Build Windows installer, ZIP and sources on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          path: server
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: aaron13100/Showcellar
+          ref: ${{ env.WEB_REF }}
+          persist-credentials: false
+          path: web
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-ffmpeg-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FFMPEG_RUN_ID }}
+          path: ${{ runner.temp }}/ffmpeg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-ffmpeg-x64-source
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FFMPEG_RUN_ID }}
+          path: ${{ runner.temp }}/ffmpeg-source
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick mono-devel nsis
+          makensis -VERSION
+      - name: Publish the Windows server
+        working-directory: server
+        run: |
+          dotnet publish Jellyfin.Server/SlopTank.Server.csproj -c Release -r win-x64 \
+            --self-contained true -o "$RUNNER_TEMP/server-publish"
+      - name: Build the public web client
+        working-directory: web
+        run: |
+          npm ci
+          npm run build:production
+      - name: Assemble public downloads and corresponding source
+        working-directory: server
+        run: |
+          python -u apps/windows/build-installer.py \
+            --version "$RELEASE_VERSION" --web-ref "$WEB_REF" \
+            --server "$RUNNER_TEMP/server-publish" --web "$GITHUB_WORKSPACE/web" \
+            --ffmpeg "$RUNNER_TEMP/ffmpeg" \
+            --ffmpeg-source "$RUNNER_TEMP/ffmpeg-source/windows-ffmpeg-x64-source.tar" \
+            --work "$RUNNER_TEMP/package" --output "$RUNNER_TEMP/downloads"
+          (cd "$RUNNER_TEMP/downloads" && sha256sum Showcellar-* > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer
+          path: |
+            ${{ runner.temp }}/downloads/*.exe
+            ${{ runner.temp }}/downloads/*.zip
+            ${{ runner.temp }}/downloads/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-corresponding-source
+          path: |
+            ${{ runner.temp }}/downloads/*.tar
+            ${{ runner.temp }}/downloads/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+      - name: Build the disposable add-on smoke fixture
+        working-directory: server
+        run: |
+          package="$RUNNER_TEMP/package"
+          fixture="$package/payload"
+          mkdir "$fixture/setup" "$fixture/menu"
+          mcs -sdk:4.7.2 -target:exe -out:"$fixture/setup/setup.exe" apps/windows/SmokeAddon.cs
+          cp "$fixture/setup/setup.exe" "$fixture/menu/menu.exe"
+          cp apps/windows/smoke-menu.json "$fixture/menu/menu.json"
+          makensis -DPAYLOAD="$fixture" -DOUTPUT="$RUNNER_TEMP/Showcellar-smoke-fixture.exe" \
+            -DVERSION="$RELEASE_VERSION" -DICON="$package/Showcellar.ico" \
+            -DPLUGIN_DIR="$package/plugins" apps/windows/showcellar.nsi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-smoke-fixture
+          path: ${{ runner.temp }}/Showcellar-smoke-fixture.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  smoke:
+    name: Install, use, upgrade and remove on Windows
+    needs: package
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-installer
+          path: ${{ runner.temp }}/downloads
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-smoke-fixture
+          path: ${{ runner.temp }}/downloads
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the pinned browser driver
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/browser" --no-save --no-audit --no-fund @playwright/test@1.61.1
+      - name: Get the pinned upstream Jellyfin installer
+        shell: pwsh
+        run: |
+          $upstream = Join-Path $env:RUNNER_TEMP jellyfin-upstream.exe
+          Invoke-WebRequest -Uri 'https://repo.jellyfin.org/files/server/windows/stable/v12.4/amd64/jellyfin_12.4_windows-x64.exe' -OutFile $upstream
+          $actual = (Get-FileHash -Algorithm SHA256 $upstream).Hash
+          if ($actual -ne '52085ad1156450146ffdbda16c783683218bfcf9a6fa70b8232c7b6a36b4a9c6') {
+            throw "Unexpected upstream Jellyfin installer hash: $actual"
+          }
+      - name: Run the Windows installer journeys
+        shell: pwsh
+        run: |
+          $env:NODE_PATH = Join-Path $env:RUNNER_TEMP browser/node_modules
+          $downloads = Join-Path $env:RUNNER_TEMP downloads
+          $name = "Showcellar-$env:RELEASE_VERSION-windows-x64"
+          python -u apps/windows/smoke-installer.py --installer "$downloads/$name.exe" `
+            --zip "$downloads/$name.zip" --fixture-installer "$downloads/Showcellar-smoke-fixture.exe" `
+            --jellyfin-installer "$env:RUNNER_TEMP/jellyfin-upstream.exe" `
+            --work-dir "$env:RUNNER_TEMP/windows-installer-smoke"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-installer-smoke-evidence
+          path: |
+            ${{ runner.temp }}/windows-installer-smoke/installer-journey.json
+            ${{ runner.temp }}/windows-installer-smoke/**/browser-journey.json
+            ${{ runner.temp }}/windows-installer-smoke/**/*.png
+            ${{ runner.temp }}/windows-installer-smoke/**/trace.zip
+            ${{ runner.temp }}/windows-installer-smoke/zip/server.log
+          retention-days: 7

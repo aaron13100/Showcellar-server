@@ -1,0 +1,13 @@
+{
+  "SlopTankMenuItems": [
+    {
+      "title": "Smoke command",
+      "action": "smoke command with spaces"
+    },
+    {
+      "title": "Smoke library URL",
+      "action": "smoke-library",
+      "needsServer": true
+    }
+  ]
+}

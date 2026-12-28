@@ -1,0 +1,8 @@
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-12-28. -->
+<!-- The tray uses the Windows-supplied .NET Framework, independently of server builds. -->
+<Project>
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

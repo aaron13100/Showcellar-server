@@ -1,4 +1,4 @@
-<!-- SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-11, 2026-11-15, 2026-12-21, 2026-12-23, 2026-12-24. -->
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-28. -->
 # Showcellar for macOS
 
 Showcellar uses one Mac download for Intel and Apple chips (M1 or later), targeting
@@ -49,12 +49,14 @@ changing any of them, and eject any mounted disk image with that volume name fir
 
 Each Server includes its standalone SVG converter. The launcher supplies the shared
 plugin directory through `JELLYFIN_BundledIntroSkipper__Path`. The server's normal plugin
-loader copies Intro Skipper 12.0.4.0 into a new profile, enabling automatic
-new-media analysis and settled-season reanalysis. Existing plugins/settings
-are retained. EF Core and SQLite pins match the official plugin's 10.0.11 ABI.
+loader copies Intro Skipper 12.0.8.0 into a new profile, enabling automatic
+new-media analysis and settled-season reanalysis. At startup it also upgrades the
+active 12.0.4.0 copy shipped in Showcellar 0.2.0 if its DLL matches the shipped
+SHA-256. Settings and saved segments stay in the profile. Disabled, removed,
+modified and other versions are left alone.
 
 Build from the public Showcellar-server repository with Xcode command line tools,
-.NET 10 and Python 3.12. On each matching native Mac, choose a new output directory
+.NET 10, Python 3.12 and a current Node.js LTS with npm. On each matching native Mac, choose a new output directory
 and run the native recipe.
 
 ```sh
@@ -64,7 +66,14 @@ python3 apps/macos/build-native.py --rid osx-x64 --output build/osx-x64
 
 `build-native.py` uses self-contained `dotnet publish` (including SVG) and
 Swift, with fixed command deadlines and normal priority.
-`fetch-components.py` verifies the pinned Intro Skipper archive hash. FFmpeg is
+`fetch-components.py` verifies the pinned Intro Skipper source archive hash.
+The upstream binary requires Jellyfin 12.4. The script builds the tagged source
+with Jellyfin 12.0.0 and UTF.Unknown 2.6.0 to match the server, retaining EF Core
+SQLite 10.0.11. It uses npm to run pnpm 10 for the embedded dashboard. To rebuild
+just the plugin, run `python3 apps/macos/fetch-components.py --output build/plugin`
+and use `build/plugin/IntroSkipper` as the plugin directory below.
+
+FFmpeg is
 built separately from the pinned source by `.github/workflows/ffmpeg-subtitles.yml`;
 the universal workflow downloads both architecture artifacts from its fixed run,
 checks their source pins and binary hashes, and packages the corresponding-source
@@ -134,52 +143,9 @@ signing permits native execution;
 Developer ID signing, notarization and exact-component source/licence clearance
 remain requirements for public distribution.
 
-### Menu extension
+### Launcher add-ons
 
-A bundled helper app may add items to the menu-bar menu. The launcher looks for
-exactly one, at `Showcellar.app/Contents/Helpers/MenuExtension.app`. The public
-build has none, so it gets no extra items.
-
-- The helper's `Info.plist` key `SlopTankMenuItems` is an array of dictionaries:
-  `title` (string), `action` (string) and `needsServer` (boolean, default
-  false). The launcher reads it once at start. An entry without a title or an
-  action is logged and skipped.
-- At launcher start the helper's executable is run once with no arguments.
-- Choosing an item runs it with `<action>`, or `<action> <library URL>` when
-  `needsServer` is true.
-- A `needsServer` item appears directly under Open Library and is enabled exactly
-  when Open Library is. The other items form one group above Quit.
-- Choosing an item first ends the process that item started before, if it is
-  still running, then starts a new one.
-- A failure to run it on a click is shown with the executable's path and the
-  underlying error. A failure at launcher start is logged. The helper owns its
-  windows and reports its own errors after that.
-
-Staging a helper is a separate step after assembly. Sign the helper, then the
-app, and verify the result with `codesign --verify --deep --strict`.
-
-### First-run setup
-
-A bundled program may prepare a new library before the server starts for the
-first time. The launcher looks for it at
-`Showcellar.app/Contents/Resources/FirstRunSetup/setup`, a regular executable file.
-The public build has none, so its server starts directly.
-
-- `setup before --data DIR --config DIR --cache DIR` runs when Start is chosen
-  while the server has never been ready. The three folders exist, and the
-  launcher has not yet written any network settings, so it uses the ones the
-  program leaves. Exit 0 starts the server. Exit 3 returns to the welcome window.
-  Any other exit is shown as a failure to start, with the program's output. A
-  retry runs it again. Stop and Quit send it SIGTERM.
-- `setup after` with the same arguments runs each time the server has become
-  ready. The launcher does not wait for it; a failure is only logged. An earlier
-  one that is still running is ended first.
-- Both get `SLOPTANK_EXIT_WITH_PARENT=1`: the program ends by itself when the
-  launcher is gone. Their output goes to the server log.
-
-The program owns its windows. Staging and signing it follow the same steps as a
-menu extension. Personal builds may supply `--import-addon DIR` to the native
-recipe: its `build.py` writes the program into the staged `FirstRunSetup` folder.
+The macOS and Windows launchers share the [setup and menu contracts](../launcher-addons.md).
 
 Profiles live outside the app, by default in the user's Application Support
 folder. Before first startup an empty data folder may be selected; existing files

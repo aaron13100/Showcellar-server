@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-21, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-28.
 """Retain public component source archives and notices beside candidate binaries."""
 
 from __future__ import annotations
@@ -274,8 +274,10 @@ def collect_managed_sources(output: Path, runtimes: dict[str, Path]) -> tuple[li
     """Retain actual source bindings and the LGPL replacement materials."""
     graphs = []
     packages = {}
+    option_files = []
     for rid, runtime in sorted(runtimes.items()):
-        server = runtime / "Server"
+        server = runtime if rid == "win-x64" else runtime / "Server"
+        option_files.append((server / "sqlite-build-options.txt").read_bytes())
         data = json.loads((server / "source-locations.json").read_text(encoding="utf-8"))
         if not isinstance(data.get("packages"), list) or not data["packages"]:
             raise ValueError(f"missing managed source bindings for {rid}")
@@ -309,8 +311,6 @@ def collect_managed_sources(output: Path, runtimes: dict[str, Path]) -> tuple[li
     archives.append({"name": "SQLite", "version": "3.53.3", "file": f"managed-source-kit/{sqlite_file.name}",
                      "url": source["archive"], "sha256": source["sha256"],
                      "sourceId": source["sourceId"]})
-    option_files = [(runtime / "Server/sqlite-build-options.txt").read_bytes()
-                    for runtime in runtimes.values()]
     if any(value != option_files[0] for value in option_files[1:]):
         raise ValueError("runtime SQLite build options differ")
     (kit / "sqlite-build-options.txt").write_bytes(option_files[0])
@@ -320,14 +320,18 @@ def collect_managed_sources(output: Path, runtimes: dict[str, Path]) -> tuple[li
             if member is None:
                 raise ValueError(f"missing {license_name} license text")
             (kit / f"{license_name}.txt").write_bytes(member.read())
+    replacement = (
+        "beside jellyfin.exe, then test with isolated state. " if "win-x64" in runtimes else
+        "under Contents/Resources/Runtimes/<rid>/Server for the target architecture, "
+        "re-sign the copy, and test with isolated state. "
+    )
     (kit / "REBUILD-AND-RELINK.txt").write_text(
         "Each managed source entry identifies its exact repository and commit or archive. "
         "For Git sources use git clone, git checkout <commit>, and git submodule update --init --recursive.\n"
         "Extract the supplied BDInfo and TagLibSharp archives. From each extracted root, "
         "build src/BDInfo/BDInfo.csproj and src/TaglibSharp/TaglibSharp.csproj respectively "
         "with a compatible .NET SDK. On a copy of the app, replace BDInfo.dll or "
-        "TagLibSharp.dll under Contents/Resources/Runtimes/<rid>/Server for the target "
-        "architecture, re-sign the copy, and test with isolated state. You may modify "
+        "TagLibSharp.dll " + replacement + "You may modify "
         "these libraries and reverse engineer the combined work to debug your modifications.\n"
         "SQLite source ID and observed compile options are supplied. Build the SQLite "
         "amalgamation as libe_sqlite3 for the target architecture; the original native "
@@ -350,8 +354,8 @@ def collect(
         for rid in sorted(runtimes)
     }
     sources = {
-        "intro-skipper-source.tar.gz": "https://github.com/intro-skipper/intro-skipper/archive/6e0cb179007ac4c16cd9f358e9a617e791e9bf06.tar.gz",
-        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/6e0cb179007ac4c16cd9f358e9a617e791e9bf06/LICENSE",
+        "intro-skipper-source.tar.gz": "https://codeload.github.com/intro-skipper/intro-skipper/tar.gz/721697ae88f961200e5afee31204c35296957102",
+        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/721697ae88f961200e5afee31204c35296957102/LICENSE",
     }
     for name, url in sources.items():
         with urllib.request.urlopen(url, timeout=120) as source, (output / name).open("xb") as target:
@@ -382,6 +386,51 @@ def collect(
         "The FFmpeg corresponding-source kit is a separate release asset; see FFMPEG-SOURCE-ACCESS.txt.\n"
         "Public release still requires exact-component licence/source clearance, signing and notarization.\n"
     )
+
+
+def collect_windows(
+    *, payload: Path, web: Path, web_ref: str, materials: Path, output: Path,
+    source_name: str, components: dict,
+) -> None:
+    """Use the shared licence and managed-source collector for the Windows artifacts."""
+    root = Path(__file__).resolve().parents[2]
+    licenses = payload / "licenses"
+    licenses.mkdir(exist_ok=True)
+    stage_gpl_licenses(licenses)
+    for name in ("LICENSE", "LICENSE-ELECTION.md"):
+        shutil.copy2(root / name, payload / name)
+    server_ref = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=30).strip()
+    if subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=web, text=True, timeout=30).strip() != web_ref:
+        raise ValueError(f"web checkout does not match the requested commit {web_ref}")
+    for directory, name in ((root, "server-and-installer-source.tar"), (web, "web-source.tar")):
+        subprocess.run(["git", "archive", "HEAD", "-o", str(materials / name)],
+                       cwd=directory, check=True, timeout=240)
+
+    managed, archives = collect_managed_sources(materials, {"win-x64": payload})
+    manifest = {
+        "serverAndInstaller": {"repository": FFMPEG_RUN_REPOSITORY, "commit": server_ref},
+        "web": {"repository": "https://github.com/aaron13100/Showcellar", "commit": web_ref},
+        "managedSources": managed,
+        "managedSourceArchives": archives,
+        "sourceArchive": source_name,
+        **components,
+    }
+    (payload / "sources.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    shutil.copy2(payload / "sources.json", materials)
+    shutil.copytree(licenses, materials / "licenses", dirs_exist_ok=True)
+    ffmpeg_source = components["ffmpegCorrespondingSourceKit"]
+    source_access = payload / "SOURCE-ACCESS.txt"
+    source_access.write_text(
+        f"Get {source_name} and {ffmpeg_source['file']} beside the matching Showcellar download.\n"
+        "The first archive contains the server, installer, web client and dependency sources.\n"
+        "The other contains the exact FFmpeg sources, dependency sources and Windows build recipes.\n"
+        "See sources.json for exact revisions and checksums.\n", encoding="utf-8")
+    shutil.copy2(source_access, materials)
+    with tarfile.open(output / source_name, "x:gz", compresslevel=1) as archive:
+        for path in sorted(materials.iterdir()):
+            archive.add(path, arcname=path.name)
 
 
 def main() -> None:
