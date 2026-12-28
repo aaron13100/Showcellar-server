@@ -552,8 +552,9 @@ def main():
         raise RuntimeError("Run this installer test as administrator on a disposable GitHub Windows runner.")
     args.work_dir.mkdir()
 
-    program = Path(environment["ProgramFiles"]) / "Showcellar" / "Server"
-    data = Path(environment["ProgramData"]) / "Showcellar" / "Server"
+    # Python uppercases Windows environment keys before copying them into this dict.
+    program = Path(environment["PROGRAMFILES"]) / "Showcellar" / "Server"
+    data = Path(environment["PROGRAMDATA"]) / "Showcellar" / "Server"
     base_url = "http://127.0.0.1:8097"
     results = []
     stage = "preflight"
