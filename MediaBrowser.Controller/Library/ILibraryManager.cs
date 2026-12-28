@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-11, 2026-11-15, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-28.
 #pragma warning disable CA1002, CS1591
 
 using System;
@@ -783,9 +783,9 @@ namespace MediaBrowser.Controller.Library
         /// Returns the count of immediate children (non-recursive) for each parent.
         /// </summary>
         /// <param name="parentIds">The list of parent folder IDs.</param>
-        /// <param name="userId">The user ID for access filtering.</param>
+        /// <param name="user">The user for access filtering, or null to count everything.</param>
         /// <returns>Dictionary mapping parent ID to child count.</returns>
-        Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, Guid? userId);
+        Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, User? user);
 
         /// <summary>
         /// Batch-fetches played and total counts for multiple folder items.
@@ -803,6 +803,13 @@ namespace MediaBrowser.Controller.Library
         /// <param name="query">The query to configure.</param>
         /// <param name="user">The user to configure access for.</param>
         void ConfigureUserAccess(InternalItemsQuery query, User user);
+
+        /// <summary>
+        /// Limits a count of linked items to the libraries the user can open, when any library is closed to them.
+        /// </summary>
+        /// <param name="query">The query to configure.</param>
+        /// <param name="user">The user the count is for.</param>
+        void ConfigureLinkedAccess(InternalItemsQuery query, User user);
 
         Task RunMetadataSavers(BaseItem item, ItemUpdateType updateReason);
 

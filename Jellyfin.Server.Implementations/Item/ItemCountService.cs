@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -300,7 +301,7 @@ public class ItemCountService : IItemCountService
     }
 
     /// <inheritdoc/>
-    public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, Guid? userId)
+    public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, InternalItemsQuery? filter)
     {
         ArgumentNullException.ThrowIfNull(parentIds);
 
@@ -313,7 +314,16 @@ public class ItemCountService : IItemCountService
 
         var parentIdsArray = parentIds.ToArray();
 
-        var hierarchicalCounts = dbContext.BaseItems
+        var visibleChildren = dbContext.BaseItems.AsNoTracking();
+        var visibleLinks = visibleChildren;
+        if (filter?.User is not null)
+        {
+            // Whoever reaches a folder reaches its library, but a collection or playlist can point into other libraries.
+            visibleChildren = _queryHelpers.ApplyAccessFiltering(dbContext, visibleChildren, new InternalItemsQuery(filter.User));
+            visibleLinks = _queryHelpers.ApplyAccessFiltering(dbContext, visibleLinks, filter);
+        }
+
+        var hierarchicalCounts = visibleChildren
             .Where(b => b.ParentId.HasValue && parentIdsArray.Contains(b.ParentId.Value))
             .GroupBy(b => b.ParentId!.Value)
             .Select(g => new { ParentId = g.Key, Count = g.Count() })
@@ -321,7 +331,8 @@ public class ItemCountService : IItemCountService
 
         var linkedCounts = dbContext.LinkedChildren
             .Where(lc => parentIdsArray.Contains(lc.ParentId))
-            .GroupBy(lc => lc.ParentId)
+            .Join(visibleLinks, lc => lc.ChildId, b => b.Id, (lc, b) => lc.ParentId)
+            .GroupBy(parentId => parentId)
             .Select(g => new { ParentId = g.Key, Count = g.Count() })
             .ToDictionary(x => x.ParentId, x => x.Count);
 
@@ -338,10 +349,11 @@ public class ItemCountService : IItemCountService
     }
 
     /// <inheritdoc/>
-    public Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, User user)
+    public Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, InternalItemsQuery filter)
     {
         ArgumentNullException.ThrowIfNull(folderIds);
-        ArgumentNullException.ThrowIfNull(user);
+        ArgumentNullException.ThrowIfNull(filter);
+        ArgumentNullException.ThrowIfNull(filter.User);
 
         if (folderIds.Count == 0)
         {
@@ -350,14 +362,15 @@ public class ItemCountService : IItemCountService
 
         using var dbContext = _dbProvider.CreateDbContext();
         var folderIdsArray = folderIds.ToArray();
-        var filter = new InternalItemsQuery(user);
-        var userId = user.Id;
+        var userId = filter.User.Id;
 
         var leafItems = dbContext.BaseItems
             .Where(b => !b.IsFolder && !b.IsVirtualItem);
-        leafItems = _queryHelpers.ApplyAccessFiltering(dbContext, leafItems, filter);
 
-        var playedLeafItems = leafItems
+        // Whoever reaches a folder reaches its library, but a collection or playlist can point into other libraries.
+        var playedLeafItems = _queryHelpers.ApplyAccessFiltering(dbContext, leafItems, new InternalItemsQuery(filter.User))
+            .Select(b => new { b.Id, Played = b.UserData!.Any(ud => ud.UserId == userId && ud.Played) });
+        var playedLinkedItems = _queryHelpers.ApplyAccessFiltering(dbContext, leafItems, filter)
             .Select(b => new { b.Id, Played = b.UserData!.Any(ud => ud.UserId == userId && ud.Played) });
 
         var ancestorLeaves = dbContext.AncestorIds
@@ -371,7 +384,7 @@ public class ItemCountService : IItemCountService
         var linkedLeaves = dbContext.LinkedChildren
             .WhereOneOrMany(folderIdsArray, lc => lc.ParentId)
             .Join(
-                playedLeafItems,
+                playedLinkedItems,
                 lc => lc.ChildId,
                 b => b.Id,
                 (lc, b) => new { FolderId = lc.ParentId, b.Id, b.Played });
@@ -389,7 +402,7 @@ public class ItemCountService : IItemCountService
                 a => a.ParentItemId,
                 (x, a) => new { x.ParentId, DescendantId = a.ItemId })
             .Join(
-                playedLeafItems,
+                playedLinkedItems,
                 x => x.DescendantId,
                 b => b.Id,
                 (x, b) => new { FolderId = x.ParentId, b.Id, b.Played });

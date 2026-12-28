@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -149,9 +150,12 @@ public sealed partial class BaseItemRepository
             .Join(baseQuery, ai => ai.ItemId, t => t.Id, (ai, _) => ai.ParentItemId);
 
         var musicAlbumTypeName = _itemTypeLookup.BaseItemKindNames[BaseItemKind.MusicAlbum]!;
-        var topAlbumsQuery = context.BaseItems.AsNoTracking()
+        var matchingAlbums = context.BaseItems.AsNoTracking()
             .Where(album => album.Type == musicAlbumTypeName)
-            .Where(album => albumIdsWithMatchingTrack.Contains(album.Id))
+            .Where(album => albumIdsWithMatchingTrack.Contains(album.Id));
+
+        // The album is what gets returned, and a track the user may hear does not make it one they may see.
+        var topAlbumsQuery = ApplyParentalRestrictions(context, matchingAlbums, filter)
             .OrderByDescending(album => album.DateCreated)
             .ThenByDescending(album => album.Id);
 
@@ -379,6 +383,27 @@ public sealed partial class BaseItemRepository
             }
 
             seriesResults.Add((seasonId, seriesId, maxDate, mostRecentEpisodeId));
+        }
+
+        // Step 5b: A season or series is returned only if the user may see it. Otherwise its episode takes its place.
+        if (RequiresParentalRestrictions(filter) && entitiesToFetch.Count > 0)
+        {
+            var allowedIds = ApplyParentalRestrictions(
+                    context,
+                    context.BaseItems.AsNoTracking().Where(e => entitiesToFetch.Contains(e.Id)),
+                    filter)
+                .Select(e => e.Id)
+                .ToHashSet();
+
+            for (var i = 0; i < seriesResults.Count; i++)
+            {
+                var (seasonId, seriesId, maxDate, mostRecentEpisodeId) = seriesResults[i];
+                if ((seasonId ?? seriesId) is { } containerId && !allowedIds.Contains(containerId))
+                {
+                    entitiesToFetch.Add(mostRecentEpisodeId);
+                    seriesResults[i] = (null, null, maxDate, mostRecentEpisodeId);
+                }
+            }
         }
 
         // Step 6: Fetch the Season/Series entities we decided to return

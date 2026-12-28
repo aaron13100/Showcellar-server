@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-28.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -333,7 +334,7 @@ namespace Emby.Server.Implementations.Playlists
 
             var user = _userManager.GetUserById(callingUserId);
             var children = playlist.GetManageableItems().ToList();
-            var accessibleChildren = children.Where(c => c.Item2.IsVisible(user)).ToArray();
+            var accessibleChildren = playlist.GetManageableItems(user);
 
             var oldIndexAll = children.FindIndex(i => string.Equals(entryId, i.Item1.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));
             var oldIndexAccessible = accessibleChildren.FindIndex(i => string.Equals(entryId, i.Item1.ItemId?.ToString("N", CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase));

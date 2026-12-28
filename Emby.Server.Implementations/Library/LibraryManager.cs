@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-30, 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-13, 2026-11-15, 2026-11-29, 2026-12-13, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-28.
 #pragma warning disable CS1591
 #pragma warning disable CA5394
 
@@ -1938,15 +1938,35 @@ namespace Emby.Server.Implementations.Library
             return _countService.GetItemCountsForNameItem(kind, id, relatedItemKinds, query);
         }
 
-        public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, Guid? userId)
+        public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, User? user)
         {
-            return _countService.GetChildCountBatch(parentIds, userId);
+            return _countService.GetChildCountBatch(parentIds, user is null ? null : CreateLinkedCountQuery(user));
         }
 
         /// <inheritdoc/>
         public Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, User user)
         {
-            return _countService.GetPlayedAndTotalCountBatch(folderIds, user);
+            return _countService.GetPlayedAndTotalCountBatch(folderIds, CreateLinkedCountQuery(user));
+        }
+
+        private InternalItemsQuery CreateLinkedCountQuery(User user)
+        {
+            var query = new InternalItemsQuery(user);
+            ConfigureLinkedAccess(query, user);
+            return query;
+        }
+
+        /// <inheritdoc/>
+        public void ConfigureLinkedAccess(InternalItemsQuery query, User user)
+        {
+            ArgumentNullException.ThrowIfNull(query);
+            ArgumentNullException.ThrowIfNull(user);
+
+            // Everyone else can open every library, so looking the libraries up would change nothing.
+            if (!user.HasPermission(PermissionKind.EnableAllFolders) || user.GetPreference(PreferenceKind.BlockedMediaFolders).Length > 0)
+            {
+                AddUserToQuery(query, user);
+            }
         }
 
         public IReadOnlyList<BaseItem> GetItemList(InternalItemsQuery query, List<BaseItem> parents)

@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27, 2026-12-28.
 #pragma warning disable CS1591
 
 using System;
@@ -192,7 +193,7 @@ namespace Emby.Server.Implementations.Dto
                 var folderIds = accessibleItems.OfType<Folder>().Select(f => f.Id).ToList();
                 if (folderIds.Count > 0)
                 {
-                    childCountBatch = _libraryManager.GetChildCountBatch(folderIds, user?.Id);
+                    childCountBatch = _libraryManager.GetChildCountBatch(folderIds, user);
                 }
             }
 
@@ -576,13 +577,8 @@ namespace Emby.Server.Implementations.Dto
                     // For these types we can try to optimize and assume these values will be equal
                     if (item is MusicAlbum || item is Season || item is Playlist)
                     {
+                        // Never the number of links: it includes what this user may not open.
                         dto.ChildCount = dto.RecursiveItemCount;
-                        var folderChildCount = folder.LinkedChildren.Length;
-                        // The default is an empty array, so we can't reliably use the count when it's empty
-                        if (folderChildCount > 0)
-                        {
-                            dto.ChildCount ??= folderChildCount;
-                        }
                     }
 
                     if (options.ContainsField(ItemFields.ChildCount))

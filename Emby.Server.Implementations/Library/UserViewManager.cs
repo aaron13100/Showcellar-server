@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -210,6 +211,10 @@ namespace Emby.Server.Implementations.Library
             {
                 // Only grab the index container for media
                 var container = item.IsFolder || !request.GroupItems ? null : item.LatestItemsIndexContainer;
+                if (container is not null && request.User is not null && !container.IsVisible(request.User))
+                {
+                    container = null;
+                }
 
                 if (container is null)
                 {

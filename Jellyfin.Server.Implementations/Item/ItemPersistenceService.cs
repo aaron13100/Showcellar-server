@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-02, 2026-11-03, 2026-11-13, 2026-11-15, 2026-12-13, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-28.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -198,16 +198,23 @@ public class ItemPersistenceService : IItemPersistenceService
         // Use WhereOneOrMany instead of a raw HashSet.Contains so large id sets are bound as a
         // single parameter (json_each) rather than one SQL variable per id, which would otherwise
         // overflow SQLite's variable limit when deleting many items at once (e.g. migrations).
-        var ownerIds = descendantIds.ToArray();
-        var extraIds = context.BaseItems
-            .Where(e => e.OwnerId.HasValue)
-            .WhereOneOrMany(ownerIds, e => e.OwnerId!.Value)
-            .Select(e => e.Id)
-            .ToArray();
-
-        foreach (var extraId in extraIds)
+        // An extra can own extras itself, so repeat until nothing new turns up. Only new ids go round again,
+        // so items that own each other end the loop.
+        var frontier = descendantIds.ToArray();
+        while (frontier.Length > 0)
         {
-            descendantIds.Add(extraId);
+            var ownedIds = context.BaseItems
+                .Where(e => e.OwnerId.HasValue)
+                .WhereOneOrMany(frontier, e => e.OwnerId!.Value)
+                .Select(e => e.Id)
+                .Concat(context.BaseItems
+                    .Where(e => e.ParentId.HasValue)
+                    .WhereOneOrMany(frontier, e => e.ParentId!.Value)
+                    .Select(e => e.Id))
+                .Distinct()
+                .ToArray();
+
+            frontier = [.. ownedIds.Where(descendantIds.Add)];
         }
 
         var relatedItems = descendantIds.ToArray();
@@ -628,8 +635,9 @@ public class ItemPersistenceService : IItemPersistenceService
 
         context.SaveChanges();
 
+        // A folder read without its links has an empty list that means "not read". Its stored links stay as they are.
         var folderIds = tuples
-            .Where(t => t.Item is Folder)
+            .Where(t => t.Item is Folder { LinkedChildrenLoaded: true })
             .Select(t => t.Item.Id)
             .ToList();
 
@@ -659,15 +667,29 @@ public class ItemPersistenceService : IItemPersistenceService
             context.SaveChanges();
         }
 
+        // The record id in a link is only a cache: an entry whose record is gone is looked up again by its path.
+        var linkedRecordIds = tuples
+            .Select(t => t.Item)
+            .OfType<Folder>()
+            .Where(f => f.LinkedChildrenLoaded)
+            .SelectMany(f => f.LinkedChildren)
+            .Where(lc => lc.ItemId.HasValue && !lc.ItemId.Value.IsEmpty())
+            .Select(lc => lc.ItemId!.Value)
+            .Distinct()
+            .ToList();
+        var knownRecordIds = linkedRecordIds.Count > 0
+            ? context.BaseItems.WhereOneOrMany(linkedRecordIds, e => e.Id).Select(e => e.Id).ToHashSet()
+            : [];
+
         foreach (var item in tuples)
         {
-            if (item.Item is Folder folder)
+            if (item.Item is Folder { LinkedChildrenLoaded: true } folder)
             {
                 if (folder.LinkedChildren.Length > 0)
                 {
 #pragma warning disable CS0618 // Type or member is obsolete - legacy path resolution for old data
                     var pathsToResolve = folder.LinkedChildren
-                        .Where(lc => (!lc.ItemId.HasValue || lc.ItemId.Value.IsEmpty()) && !string.IsNullOrEmpty(lc.Path))
+                        .Where(lc => !string.IsNullOrEmpty(lc.Path) && (!lc.ItemId.HasValue || !knownRecordIds.Contains(lc.ItemId.Value)))
                         .Select(lc => lc.Path)
                         .Distinct()
                         .ToList();
@@ -684,11 +706,15 @@ public class ItemPersistenceService : IItemPersistenceService
                     foreach (var linkedChild in folder.LinkedChildren)
                     {
                         var childItemId = linkedChild.ItemId;
-                        if (!childItemId.HasValue || childItemId.Value.IsEmpty())
+                        if (!childItemId.HasValue || !knownRecordIds.Contains(childItemId.Value))
                         {
                             if (!string.IsNullOrEmpty(linkedChild.Path) && pathToIdMap.TryGetValue(linkedChild.Path, out var resolvedId))
                             {
                                 childItemId = resolvedId;
+                            }
+                            else if (Guid.TryParse(linkedChild.LibraryItemId, out var libraryItemId) && !libraryItemId.IsEmpty())
+                            {
+                                childItemId = libraryItemId;
                             }
                         }
 #pragma warning restore CS0618

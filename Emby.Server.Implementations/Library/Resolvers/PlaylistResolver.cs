@@ -1,9 +1,11 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
 #nullable disable
 
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Emby.Server.Implementations.Playlists;
 using Jellyfin.Data.Enums;
 using Jellyfin.Extensions;
 using MediaBrowser.Controller.Library;
@@ -42,6 +44,18 @@ namespace Emby.Server.Implementations.Library.Resolvers
                     {
                         Path = args.Path,
                         Name = filename.Replace("[playlist]", string.Empty, StringComparison.OrdinalIgnoreCase).Trim(),
+                        OpenAccess = true
+                    };
+                }
+
+                // Everything directly inside the internal playlists folder is a playlist, even without its playlist.xml.
+                // A scan would otherwise take the playlist for deleted and remove it with its entries.
+                if (args.Parent is PlaylistsFolder)
+                {
+                    return new Playlist
+                    {
+                        Path = args.Path,
+                        Name = filename,
                         OpenAccess = true
                     };
                 }
