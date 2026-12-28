@@ -91,11 +91,28 @@ function Open-TrayMenu {
     $iconSelector = Match-Property $name 'Showcellar'
     $icon = First-Visible $trayBar $iconSelector
     if (!$icon) {
-        $overflowSelector = [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]] @(
-            (Match-Property $name 'Show hidden icons'),
-            (Match-Property $name 'Show Notification Icons')
+        $automationId = [System.Windows.Automation.AutomationElement]::AutomationIdProperty
+        $overflowSelector = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]] @(
+            (Match-Property $windowClass 'SystemTray.NormalButton'),
+            (Match-Property $automationId 'SystemTrayIcon')
         ))
-        $more = Await-Control 'the taskbar hidden-icons button' { First-Visible $trayBar $overflowSelector }
+        try {
+            $more = Await-Control 'the taskbar hidden-icons button' {
+                $buttons = @($trayBar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:condition) |
+                    Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty })
+                $named = @($buttons | Where-Object { $_.Current.Name -match 'hidden icons|notification chevron|show notification icons' })
+                if ($named.Count -eq 1) { return $named[0] }
+                $trayButtons = @($trayBar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $overflowSelector) |
+                    Where-Object { $_.Current.IsEnabled -and !$_.Current.IsOffscreen -and !$_.Current.BoundingRectangle.IsEmpty })
+                if ($trayButtons.Count -eq 1) { return $trayButtons[0] }
+            }
+        } catch {
+            foreach ($control in $trayBar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:condition)) {
+                $current = $control.Current
+                Write-Host "Taskbar: '$($current.Name)' class '$($current.ClassName)' id '$($current.AutomationId)' at $($current.BoundingRectangle)"
+            }
+            throw
+        }
         Click-Control $more
         $explorerProcess = Match-Property ([System.Windows.Automation.AutomationElement]::ProcessIdProperty) (
             $trayBar.Current.ProcessId
