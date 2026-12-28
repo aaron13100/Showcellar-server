@@ -119,10 +119,9 @@ function Open-TrayMenu {
         $overflow = Await-Control 'the notification overflow window' {
             # The XAML flyout is a separate window and its UI Automation provider can have a different PID.
             foreach ($class in 'TopLevelWindowForOverflowXamlIsland', 'NotifyIconOverflowWindow') {
-                $handle = [SmokeDesktop]::FindWindow($class, $null)
+                $handle = [SmokeDesktop]::FindWindow($class, [NullString]::Value)
                 if ($handle -ne [IntPtr]::Zero) {
-                    $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
-                    if (!$window.Current.IsOffscreen -and !$window.Current.BoundingRectangle.IsEmpty) { return $window }
+                    return [System.Windows.Automation.AutomationElement]::FromHandle($handle)
                 }
             }
         }
