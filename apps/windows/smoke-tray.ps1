@@ -13,6 +13,7 @@ public static class SmokeDesktop
 {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string windowName);
 }
 '@
 
@@ -29,9 +30,10 @@ function Match-Property($Property, $Value) {
     [System.Windows.Automation.PropertyCondition]::new($Property, $Value)
 }
 
-function First-Visible($Root, $Selector) {
+function First-Visible($Root, $Selector, [string]$NamePattern) {
     if (!$Root) { return }
     foreach ($element in $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $Selector)) {
+        if ($NamePattern -and $element.Current.Name -notmatch $NamePattern) { continue }
         if ($element.Current.IsEnabled -and !$element.Current.IsOffscreen -and !$element.Current.BoundingRectangle.IsEmpty) {
             return $element
         }
@@ -114,12 +116,26 @@ function Open-TrayMenu {
             throw
         }
         Click-Control $more
-        $explorerProcess = Match-Property ([System.Windows.Automation.AutomationElement]::ProcessIdProperty) (
-            $trayBar.Current.ProcessId
-        )
-        $overflowIcon = [System.Windows.Automation.AndCondition]::new($iconSelector, $explorerProcess)
-        $icon = Await-Control 'the Showcellar notification icon' {
-            First-Visible $script:desktop $overflowIcon
+        $overflow = Await-Control 'the notification overflow window' {
+            # The XAML flyout is a separate window and its UI Automation provider can have a different PID.
+            foreach ($class in 'TopLevelWindowForOverflowXamlIsland', 'NotifyIconOverflowWindow') {
+                $handle = [SmokeDesktop]::FindWindow($class, $null)
+                if ($handle -ne [IntPtr]::Zero) {
+                    $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+                    if (!$window.Current.IsOffscreen -and !$window.Current.BoundingRectangle.IsEmpty) { return $window }
+                }
+            }
+        }
+        try {
+            $icon = Await-Control 'the Showcellar notification icon' {
+                First-Visible $overflow $script:condition '^Showcellar\b'
+            }
+        } catch {
+            foreach ($control in $overflow.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:condition)) {
+                $current = $control.Current
+                Write-Host "Overflow: '$($current.Name)' class '$($current.ClassName)' id '$($current.AutomationId)' at $($current.BoundingRectangle)"
+            }
+            throw
         }
     }
     Click-Control $icon -Right
