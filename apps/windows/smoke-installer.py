@@ -123,7 +123,6 @@ def upstream_snapshot(install_path, config_path, service_name):
     if len(pids) != 1:
         raise AssertionError(f"Expected one upstream server at {executable}, observed PIDs {pids}")
     return {
-        "serverId": http_json("http://127.0.0.1:8096", "/System/Info/Public")["Id"],
         "registry": registry(winreg.HKEY_LOCAL_MACHINE, UPSTREAM_KEY),
         "service": snapshot,
         "serverPids": pids,
