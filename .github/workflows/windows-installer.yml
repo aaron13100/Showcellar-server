@@ -57,7 +57,7 @@ jobs:
       - name: Install Linux packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends imagemagick mono-devel nsis
+          sudo apt-get install -y --no-install-recommends imagemagick librsvg2-bin mono-devel nsis
           makensis -VERSION
       - name: Publish the Windows server
         working-directory: server
