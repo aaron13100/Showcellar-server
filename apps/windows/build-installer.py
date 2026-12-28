@@ -14,7 +14,6 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[2]
 WINDOWS = ROOT / "apps/windows"
 MACOS = ROOT / "apps/macos"
@@ -33,6 +32,7 @@ NSSM_SOURCE_URL = f"https://codeload.github.com/mobileproxy/nssm/tar.gz/{NSSM_CO
 NSSM_SOURCE_HASH = "2ab572a68c48bdcf303c5f2b4d5ae6171e861f48039c6ce6894fea1075914dd0"
 SHELL_PLUGIN_URL = "https://nsis.sourceforge.io/mediawiki/images/1/1d/ShellExecAsUserUnicodeUpdate.zip"
 SHELL_PLUGIN_HASH = "79bdd3e54a9ba9c30af85557b475d2322286f8726687f2e23afa772aac6049ab"
+SQLITE_WIN_X64_HASH = "b7385d722c83fb52142a00477a726723745916d22a555711ee89834c1111fb2e"
 INTRO_LICENSE_HASH = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
 
 
@@ -128,13 +128,15 @@ def build(args: argparse.Namespace) -> None:
     for path in ("jellyfin.exe", "svg-rasterizer/svg-rasterizer.exe", "jellyfin-web/index.html"):
         if not (payload / path).is_file():
             raise ValueError(f"missing Windows payload file: {payload / path}")
-    (payload / "licenses").mkdir()
+    (payload / "licenses").mkdir(exist_ok=True)
     materials = work / "materials"
     materials.mkdir()
     collector = runpy.run_path(str(MACOS / "release-materials.py"))
     fetch = runpy.run_path(str(MACOS / "fetch-components.py"))
     notices = runpy.run_path(str(MACOS / "build-native.py"))
     notices["stage_managed_notices"](payload)
+    collector["verify_source_checksum"](payload / "e_sqlite3.dll", SQLITE_WIN_X64_HASH)
+    shutil.copyfile(WINDOWS / "sqlite-win-x64-options.txt", payload / "sqlite-build-options.txt")
     components = {
         **stage_ffmpeg(args, payload, name, collector),
         **stage_intro_skipper(payload, materials, work, fetch),

@@ -489,6 +489,19 @@ def portable_journey(archive, work, base_url, record):
     ffmpeg = server.parent / "ffmpeg" / "ffmpeg.exe"
     for path in (web / "index.html", ffmpeg):
         check(path.is_file(), True, f"portable payload {path}")
+    sqlite = ctypes.CDLL(str(server.parent / "e_sqlite3.dll"))
+    sqlite.sqlite3_compileoption_get.argtypes = [ctypes.c_int]
+    sqlite.sqlite3_compileoption_get.restype = ctypes.c_char_p
+    sqlite.sqlite3_sourceid.restype = ctypes.c_char_p
+    sqlite_options = []
+    while option := sqlite.sqlite3_compileoption_get(len(sqlite_options)):
+        sqlite_options.append(option.decode("ascii"))
+    published_options = (server.parent / "sqlite-build-options.txt").read_text(encoding="ascii").splitlines()
+    check(sqlite_options, published_options, "matching Windows SQLite build options")
+    provenance = json.loads((server.parent / "sources.json").read_text(encoding="utf-8"))
+    sqlite_source = next(item for item in provenance["managedSourceArchives"] if item["name"] == "SQLite")
+    check(sqlite.sqlite3_sourceid().decode("ascii"), sqlite_source["sourceId"], "matching Windows SQLite source ID")
+    record("portable-sqlite-provenance", {"options": sqlite_options, "sourceId": sqlite_source["sourceId"]})
     for path in ("ShowcellarTray.exe", "nssm.exe", "setup.exe", "menu.exe", "Uninstall.exe"):
         check(list((work / "portable").rglob(path)), [], f"portable ZIP excludes {path}")
     config = work / "data" / "config"
