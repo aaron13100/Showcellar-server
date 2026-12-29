@@ -127,7 +127,7 @@ jobs:
           )
           docker buildx build "${build_args[@]}" --target runtime -t "$IMAGE:$tag" "$context"
           docker buildx build "${build_args[@]}" --target source -t "$IMAGE-source:$tag" "$context"
-          docker image inspect --format '{{.Id}} {{join .RepoTags ", "}}' "$IMAGE:$tag" "$IMAGE-source:$tag"
+          docker image inspect --format '{{.Id}} {{.RepoTags}}' "$IMAGE:$tag" "$IMAGE-source:$tag"
           bash apps/docker/smoke.sh "$IMAGE:$tag" "$IMAGE-source:$tag" "$ARCH" "$VERSION"
       - name: Stage the qualified images in GHCR
         shell: bash

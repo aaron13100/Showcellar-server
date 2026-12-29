@@ -62,7 +62,8 @@ def main() -> None:
 
     for path, name in (
         (Path("LICENSE"), "Server-LICENSE"),
-        (Path("/licenses/web-LICENSE"), "Web-LICENSE"),
+        (Path("/licenses/LICENSE"), "Web-LICENSE"),
+        (Path("/licenses/THIRD-PARTY-NOTICES.txt"), "Web-THIRD-PARTY-NOTICES.txt"),
         (server / "THIRD-PARTY-NOTICES.txt", "Server-THIRD-PARTY-NOTICES.txt"),
         (server / "svg-rasterizer/THIRD-PARTY-NOTICES.txt", "SVG-THIRD-PARTY-NOTICES.txt"),
         (Path("apps/docker/README.md"), "README.md"),

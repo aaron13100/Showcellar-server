@@ -61,13 +61,13 @@ verify_ffmpeg() {
 verify_materials() {
     docker exec "$container" test -x /jellyfin/svg-rasterizer/svg-rasterizer
     docker exec "$container" test -s /jellyfin/IntroSkipper/IntroSkipper.dll
+    docker cp "$container:/usr/share/showcellar" "$work/runtime-notices"
+    docker cp "$source_container:/usr/share/showcellar" "$work/source-notices"
+    diff -r "$work/runtime-notices" "$work/source-notices"
     local file
-    for file in GPL-2.0.txt GPL-3.0.txt IntroSkipper-LICENSE Server-THIRD-PARTY-NOTICES.txt SVG-THIRD-PARTY-NOTICES.txt; do
-        docker exec "$container" test -s "/usr/share/showcellar/$file"
+    for file in GPL-2.0.txt GPL-3.0.txt IntroSkipper-LICENSE Server-THIRD-PARTY-NOTICES.txt SVG-THIRD-PARTY-NOTICES.txt Web-THIRD-PARTY-NOTICES.txt; do
+        test -s "$work/runtime-notices/$file"
     done
-    docker cp "$container:/usr/share/showcellar/sources.json" "$work/runtime.json"
-    docker cp "$source_container:/usr/share/showcellar/sources.json" "$work/source.json"
-    cmp "$work/runtime.json" "$work/source.json"
     docker cp "$source_container:/source/debian/installed-packages.tsv" "$work/source-packages.tsv"
     test -s "$work/source-packages.tsv"
     docker cp "$source_container:/source/managed-source-kit/REBUILD-AND-RELINK.txt" "$work/relink.txt"
@@ -77,7 +77,7 @@ verify_materials() {
         .sourceImage == ("ghcr.io/aaron13100/showcellar-source:" + $version) and
         ([.server.commit, .web.commit] | all(test("^[0-9a-f]{40}$"))) and
         ([.server.sha256, .web.sha256, .ffmpeg.sha256, .introSkipper.sha256] | all(test("^[0-9a-f]{64}$")))
-    ' "$work/runtime.json"
+    ' "$work/runtime-notices/sources.json"
     printf 'Runtime notices and matching source manifest verified\n'
 }
 

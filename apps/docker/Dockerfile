@@ -62,13 +62,14 @@ COPY server.tar web.tar /source/
 COPY ffmpeg-sources/ /source/ffmpeg/
 COPY --from=debian-source /debian-source /source/debian/
 COPY --from=intel /intel/source /source/intel/
-COPY --from=web /src/LICENSE /licenses/web-LICENSE
+COPY --from=web /src/dist/LICENSE /src/dist/THIRD-PARTY-NOTICES.txt /licenses/
 RUN --mount=type=bind,source=ffmpeg.deb,target=/ffmpeg.deb \
     python3 apps/docker/container-materials.py "$TARGETARCH" "$SERVER_REF" "$WEB_REF" "$RELEASE_VERSION" "$FFMPEG_RUN_ID"
 
 FROM packages AS runtime
 ARG SERVER_REF RELEASE_VERSION
 ENV HEALTHCHECK_URL="http://localhost:8096/health" \
+    DEBIAN_FRONTEND="noninteractive" \
     LC_ALL="en_US.UTF-8" LANG="en_US.UTF-8" LANGUAGE="en_US:en" \
     JELLYFIN_DATA_DIR="/config" JELLYFIN_CONFIG_DIR="/config/config" JELLYFIN_LOG_DIR="/config/log" \
     JELLYFIN_CACHE_DIR="/cache" XDG_CACHE_HOME="/cache" \
@@ -87,7 +88,7 @@ EXPOSE 8096
 VOLUME ["/config", "/cache"]
 ENTRYPOINT ["/jellyfin/jellyfin"]
 HEALTHCHECK --interval=30s --timeout=30s --start-period=10s --retries=3 \
-    CMD curl --noproxy localhost -LfsS "$HEALTHCHECK_URL" || exit 1
+    CMD curl --noproxy localhost -Lk -fsS "$HEALTHCHECK_URL" || exit 1
 
 FROM scratch AS source
 ARG SERVER_REF RELEASE_VERSION
