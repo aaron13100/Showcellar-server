@@ -1,5 +1,5 @@
 # SlopTank modification notice: added or changed by SlopTank on 2026-12-26, 2026-12-29.
-name: Remove the failed Linux preview upload
+name: Verify private GHCR provisioning with inert images
 on:
   push:
     branches:
@@ -9,33 +9,58 @@ on:
 permissions:
   packages: write
 jobs:
-  rollback:
+  bootstrap:
     if: github.repository == 'aaron13100/Showcellar-server' && github.actor == 'aaron13100'
     runs-on: ubuntu-latest
     steps:
-      - name: Remove the two packages created by run 52416943610
+      - name: Test first registration and subsequent write with an empty package
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=build-52416943610-amd64
           owner=aaron13100
           root="users/$owner/packages/container"
-          check_upload() {
-            local name=$1 digest=$2 versions package
-            package=$(gh api "$root/$name")
-            jq -e --arg name "$name" --arg owner "$owner" --arg repository "$GITHUB_REPOSITORY" '
-              .name == $name and .owner.login == $owner and
-              .visibility == "public" and .repository.full_name == $repository and .version_count == 1
-            ' <<<"$package"
-            versions=$(gh api --paginate --slurp "$root/$name/versions?per_page=100")
-            jq -e --arg tag "$tag" --arg digest "$digest" '
-              add | length == 1 and .[0].name == $digest and .[0].metadata.container.tags == [$tag]
-            ' <<<"$versions"
-          }
-          check_upload showcellar sha256:14962760894849f6e1ba1fa3237a96a9178cdb08b10396ef387c4a119255d79e
-          check_upload showcellar-source sha256:13470c0d2dc0e9718f1ceeee1bcca9091361a53b3c2e50f552bea26c0b2cd903
+          tag=private-bootstrap
           for name in showcellar showcellar-source; do
-            gh api --include --method DELETE "$root/$name" | sed -n '1p'
-            printf 'Removed the sole upload in %s\n' "$name"
+            response=$(gh api --include "$root/$name" 2>&1) && {
+              printf 'Package already exists: %s\n' "$name" >&2
+              exit 1
+            }
+            [[ "$response" == *"404 Not Found"* ]]
+          done
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fixture=$(mktemp -d "$RUNNER_TEMP/registry-bootstrap.XXXXXX")
+          printf 'Empty package for private staging.\n' >"$fixture/bootstrap.txt"
+          printf 'FROM scratch\nCOPY bootstrap.txt /bootstrap.txt\n' >"$fixture/Dockerfile"
+          docker build --provenance=false -t empty-package:not-linked "$fixture"
+          docker build --provenance=false -t empty-package:linked \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" "$fixture"
+          for name in showcellar showcellar-source; do
+            digests='[]'
+            for variant in not-linked linked; do
+              image="ghcr.io/$owner/$name:$tag"
+              docker tag "empty-package:$variant" "$image"
+              output=$(docker push "$image")
+              printf '%s\n' "$output"
+              digest=$(awk '/digest: sha256:/ { print $3 }' <<<"$output")
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              digests=$(jq --arg digest "$digest" '. + [$digest]' <<<"$digests")
+              visibility=$(gh api "$root/$name" --jq .visibility)
+              printf 'Visibility of %s after %s image: %s\n' "$name" "$variant" "$visibility"
+              if [[ "$visibility" != private ]]; then
+                versions=$(gh api --paginate --slurp "$root/$name/versions?per_page=100")
+                jq -e --arg tag "$tag" --argjson digests "$digests" '
+                  add | length > 0 and
+                  all(.[]; .name as $digest | ($digests | index($digest)) != null
+                    and (.metadata.container.tags == [] or .metadata.container.tags == [$tag]))
+                ' <<<"$versions"
+                gh api --include --method DELETE "$root/$name" | sed -n '1p'
+                printf 'Removed the public inert package %s\n' "$name"
+                exit 1
+              fi
+              status=$(curl -sS -o /dev/null -w '%{http_code}' --get \
+                --data-urlencode "scope=repository:$owner/$name:pull" --data-urlencode 'service=ghcr.io' https://ghcr.io/token)
+              [[ "$status" == 401 || "$status" == 403 ]]
+              printf 'Anonymous token HTTP %s\n' "$status"
+            done
           done
