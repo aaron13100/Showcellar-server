@@ -1,0 +1,139 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
+name: Windows FFmpeg
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - 'ci/windows-ffmpeg/**'
+    paths:
+      - .github/workflows/ffmpeg-windows.yml
+      - apps/windows/collect-ffmpeg-sources.sh
+
+permissions:
+  contents: read
+
+env:
+  FFMPEG_REF: 7250de8375a4959ac1c25c139ce9789fdac199fb # v8.1.3-2
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Set up the upstream CLANG64 toolchain
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        with:
+          update: true
+          msystem: CLANG64
+          install: >-
+            git curl wget zip mingw-w64-clang-x86_64-toolchain
+            quilt diffstat mingw-w64-clang-x86_64-nasm
+
+      - name: Check out the build workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: server
+          persist-credentials: false
+
+      - name: Check out jellyfin-ffmpeg
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jellyfin/jellyfin-ffmpeg
+          ref: ${{ env.FFMPEG_REF }}
+          path: ffmpeg
+          persist-credentials: false
+
+      - name: Build FFmpeg and retain the configured source
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          cd "$(cygpath -u "$GITHUB_WORKSPACE")/ffmpeg"
+          output="$(cygpath -u "$RUNNER_TEMP")/ffmpeg-output"
+          mkdir -p "$output"/{binaries,source}
+          git rev-parse HEAD > "$output/source/ffmpeg-commit.txt"
+          test "$(cat "$output/source/ffmpeg-commit.txt")" = "$FFMPEG_REF"
+
+          grep -q -- --enable-libfdk-aac msys2/build.sh
+          sed -i '/--enable-libfdk-aac/d' msys2/build.sh
+          git rm -r -- msys2/PKGBUILD/40-mingw-w64-fdk-aac
+          git add -- msys2/build.sh
+          git archive --prefix=jellyfin-ffmpeg/ --format=tar.gz "$(git write-tree)" > "$output/source/ffmpeg.tar.gz"
+
+          if ! LDFLAGS="-Wl,--verbose" bash msys2/build.sh > "$output/build.log" 2>&1; then
+            tail -n 100 "$output/build.log"
+            exit 1
+          fi
+          cp msys2/{ffmpeg,ffprobe}.exe "$output/binaries/"
+
+      - name: Verify the native executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $output = Join-Path $env:RUNNER_TEMP 'ffmpeg-output'
+          $bin = Join-Path $output 'binaries'
+          foreach ($name in @('ffmpeg', 'ffprobe')) {
+            $config = (& (Join-Path $bin "$name.exe") -buildconf 2>&1) -join "`n"
+            $config | Out-File (Join-Path $bin "$name-buildconf.txt") -Encoding utf8
+            if ($config -match 'fdk|nonfree' -or $config -notmatch '--enable-gpl') {
+              throw "Unexpected build configuration in $name"
+            }
+          }
+          $ffmpeg = Join-Path $bin 'ffmpeg.exe'
+          $ffprobe = Join-Path $bin 'ffprobe.exe'
+          $clip = Join-Path $output 'generated.mkv'
+          $transcode = Join-Path $output 'software.mp4'
+          & $ffmpeg -v error -f lavfi -i 'testsrc2=size=128x72:rate=12' -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 1 -c:v ffv1 -c:a pcm_s16le $clip
+          & $ffmpeg -v error -hwaccel none -i $clip -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac $transcode
+          $probe = & $ffprobe -v error -count_frames -show_entries stream=codec_type,codec_name,width,height,nb_read_frames -of json $transcode
+          $probe | Out-File (Join-Path $bin 'smoke.json') -Encoding utf8
+          $streams = ($probe -join "`n" | ConvertFrom-Json).streams
+          $video = $streams | Where-Object codec_type -eq 'video'
+          $audio = $streams | Where-Object codec_type -eq 'audio'
+          if ($streams.Count -ne 2 -or $video.codec_name -ne 'h264' -or $video.width -ne 128 -or
+              $video.height -ne 72 -or [int]$video.nb_read_frames -ne 12 -or
+              $audio.codec_name -ne 'aac' -or [int]$audio.nb_read_frames -le 0) {
+            throw "Unexpected probe result: $probe"
+          }
+          Write-Host "Decoded $($video.nb_read_frames) H.264 frames and $($audio.nb_read_frames) AAC frames"
+
+      - name: Archive the built and statically linked sources
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          workspace="$(cygpath -u "$GITHUB_WORKSPACE")"
+          output="$(cygpath -u "$RUNNER_TEMP")/ffmpeg-output"
+          collector="$workspace/server/apps/windows/collect-ffmpeg-sources.sh"
+          bash -e "$collector" "$workspace/ffmpeg" "$output"
+          (cd "$output/binaries" && sha256sum ffmpeg.exe ffprobe.exe) > "$output/source/binary-sha256.txt"
+          cp "$collector" "$workspace/server/.github/workflows/ffmpeg-windows.yml" "$output/source/"
+          tar -cf "$output/windows-ffmpeg-x64-source.tar" -C "$output/source" .
+
+      - name: Upload the Windows executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ffmpeg-x64
+          path: ${{ runner.temp }}/ffmpeg-output/binaries/
+          if-no-files-found: error
+
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ffmpeg-x64-source
+          path: ${{ runner.temp }}/ffmpeg-output/windows-ffmpeg-x64-source.tar
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the build log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ffmpeg-x64-build-log
+          path: ${{ runner.temp }}/ffmpeg-output/build.log
+          if-no-files-found: ignore

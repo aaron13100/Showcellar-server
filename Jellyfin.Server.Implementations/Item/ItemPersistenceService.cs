@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-02, 2026-11-03, 2026-11-13, 2026-11-15, 2026-12-13, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-02, 2026-11-03, 2026-11-13, 2026-11-15, 2026-12-13, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-26, 2026-12-27.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -169,7 +169,7 @@ public class ItemPersistenceService : IItemPersistenceService
         => DeleteItems(new LibraryItemRemoval(ids, LibraryRemovalReason.Library));
 
     /// <inheritdoc />
-    public void DeleteItems(LibraryItemRemoval removal)
+    public Guid[] DeleteItems(LibraryItemRemoval removal)
     {
         ArgumentNullException.ThrowIfNull(removal);
         if (!Enum.IsDefined(removal.Reason))
@@ -198,16 +198,23 @@ public class ItemPersistenceService : IItemPersistenceService
         // Use WhereOneOrMany instead of a raw HashSet.Contains so large id sets are bound as a
         // single parameter (json_each) rather than one SQL variable per id, which would otherwise
         // overflow SQLite's variable limit when deleting many items at once (e.g. migrations).
-        var ownerIds = descendantIds.ToArray();
-        var extraIds = context.BaseItems
-            .Where(e => e.OwnerId.HasValue)
-            .WhereOneOrMany(ownerIds, e => e.OwnerId!.Value)
-            .Select(e => e.Id)
-            .ToArray();
-
-        foreach (var extraId in extraIds)
+        // An extra can own extras itself, so repeat until nothing new turns up. Only new ids go round again,
+        // so items that own each other end the loop.
+        var frontier = descendantIds.ToArray();
+        while (frontier.Length > 0)
         {
-            descendantIds.Add(extraId);
+            var ownedIds = context.BaseItems
+                .Where(e => e.OwnerId.HasValue)
+                .WhereOneOrMany(frontier, e => e.OwnerId!.Value)
+                .Select(e => e.Id)
+                .Concat(context.BaseItems
+                    .Where(e => e.ParentId.HasValue)
+                    .WhereOneOrMany(frontier, e => e.ParentId!.Value)
+                    .Select(e => e.Id))
+                .Distinct()
+                .ToArray();
+
+            frontier = [.. ownedIds.Where(descendantIds.Add)];
         }
 
         var relatedItems = descendantIds.ToArray();
@@ -217,6 +224,17 @@ public class ItemPersistenceService : IItemPersistenceService
             .Select(value => value.PermalinkContentId!.Value)
             .Distinct()
             .ToArray();
+
+        // A record leaving because its file is no longer where it was may only have moved.
+        var parked = removal.Reason == LibraryRemovalReason.Library
+            ? MovedItemData.Park(context, relatedItems, recordedAt)
+            : [];
+        if (removal.Reason == LibraryRemovalReason.Requested)
+        {
+            MovedItemData.Forget(context, relatedItems);
+        }
+
+        context.DetachedLinkedChildren.WhereOneOrMany(relatedItems, e => e.ParentId).ExecuteDelete();
 
         // When batch-deleting, multiple items may have UserData for the same (UserId, CustomDataKey).
         // Moving all of them to PlaceholderId would violate the UNIQUE constraint.
@@ -296,7 +314,13 @@ public class ItemPersistenceService : IItemPersistenceService
         }
 
         context.SaveChanges();
+
+        // Where the new location was scanned first, the file's new record is already here and waiting.
+        var waiting = parked.Count == 0
+            ? []
+            : MovedItemData.FindLive(context, parked).Values.Where(found => found.Count == 1).Select(found => found[0]).ToArray();
         transaction.Commit();
+        return waiting;
     }
 
     /// <inheritdoc />
@@ -349,7 +373,7 @@ public class ItemPersistenceService : IItemPersistenceService
     }
 
     /// <inheritdoc />
-    public async Task ReattachUserDataAsync(BaseItemDto item, CancellationToken cancellationToken)
+    public async Task<RelinkedParent[]> ReattachUserDataAsync(BaseItemDto item, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
         cancellationToken.ThrowIfCancellationRequested();
@@ -363,11 +387,34 @@ public class ItemPersistenceService : IItemPersistenceService
             {
                 var userKeys = item.GetUserDataKeys().Distinct().ToList();
 
+                // What waits under the move key belongs to this item only while no other item could claim it.
+                var type = item.GetType().FullName!;
+                var moveKey = MovedItemData.Key(type, item.Path, item.Size, item.IsFolder, item.ProductionYear);
+                if (moveKey is not null
+                    && !(await MovedItemData.IsWaitingAsync(dbContext, moveKey, cancellationToken).ConfigureAwait(false)
+                        && MovedItemData.FindLive(dbContext, [new MovedItemData.Candidate(moveKey, type, item.Size, item.IsFolder)])
+                        .TryGetValue(moveKey, out var live) && live.Count == 1 && live[0].Equals(item.Id)))
+                {
+                    moveKey = null;
+                }
+
+                var lookupKeys = moveKey is null ? userKeys : [.. userKeys, moveKey];
                 var detached = await dbContext.UserData
                     .Where(e => e.ItemId == BaseItemRepository.PlaceholderId)
-                    .Where(e => userKeys.Contains(e.CustomDataKey))
+                    .Where(e => lookupKeys.Contains(e.CustomDataKey))
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
+
+                // Marks already made on this record are newer than anything that waited for it.
+                if (moveKey is not null)
+                {
+                    var own = await dbContext.UserData
+                        .Where(e => e.ItemId == item.Id)
+                        .Select(e => e.UserId)
+                        .ToListAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    detached.RemoveAll(e => e.CustomDataKey == moveKey && own.Contains(e.UserId));
+                }
 
                 if (detached.Count > 0)
                 {
@@ -380,7 +427,12 @@ public class ItemPersistenceService : IItemPersistenceService
                     .ToArrayAsync(cancellationToken)
                     .ConfigureAwait(false);
 
+                var relinked = moveKey is null
+                    ? []
+                    : await MovedItemData.RelinkAsync(dbContext, item.Id, moveKey, cancellationToken).ConfigureAwait(false);
+
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return relinked;
             }
         }
     }
@@ -406,7 +458,9 @@ public class ItemPersistenceService : IItemPersistenceService
                     .ThenByDescending(e => e.PlayCount)
                     .ThenByDescending(e => e.PlaybackPositionTicks)
                     .First(),
-                Keys: userKeys.Union(g.Select(e => e.CustomDataKey)).ToList()))
+                Keys: userKeys.Union(g.Select(e => e.CustomDataKey))
+                    .Where(key => !key.StartsWith(MovedItemData.KeyPrefix, StringComparison.Ordinal))
+                    .ToList()))
             .ToList();
 
         dbContext.UserData.RemoveRange(detached);
@@ -628,8 +682,9 @@ public class ItemPersistenceService : IItemPersistenceService
 
         context.SaveChanges();
 
+        // A folder read without its links has an empty list that means "not read". Its stored links stay as they are.
         var folderIds = tuples
-            .Where(t => t.Item is Folder)
+            .Where(t => t.Item is Folder { LinkedChildrenLoaded: true })
             .Select(t => t.Item.Id)
             .ToList();
 
@@ -659,15 +714,29 @@ public class ItemPersistenceService : IItemPersistenceService
             context.SaveChanges();
         }
 
+        // The record id in a link is only a cache: an entry whose record is gone is looked up again by its path.
+        var linkedRecordIds = tuples
+            .Select(t => t.Item)
+            .OfType<Folder>()
+            .Where(f => f.LinkedChildrenLoaded)
+            .SelectMany(f => f.LinkedChildren)
+            .Where(lc => lc.ItemId.HasValue && !lc.ItemId.Value.IsEmpty())
+            .Select(lc => lc.ItemId!.Value)
+            .Distinct()
+            .ToList();
+        var knownRecordIds = linkedRecordIds.Count > 0
+            ? context.BaseItems.WhereOneOrMany(linkedRecordIds, e => e.Id).Select(e => e.Id).ToHashSet()
+            : [];
+
         foreach (var item in tuples)
         {
-            if (item.Item is Folder folder)
+            if (item.Item is Folder { LinkedChildrenLoaded: true } folder)
             {
                 if (folder.LinkedChildren.Length > 0)
                 {
 #pragma warning disable CS0618 // Type or member is obsolete - legacy path resolution for old data
                     var pathsToResolve = folder.LinkedChildren
-                        .Where(lc => (!lc.ItemId.HasValue || lc.ItemId.Value.IsEmpty()) && !string.IsNullOrEmpty(lc.Path))
+                        .Where(lc => !string.IsNullOrEmpty(lc.Path) && (!lc.ItemId.HasValue || !knownRecordIds.Contains(lc.ItemId.Value)))
                         .Select(lc => lc.Path)
                         .Distinct()
                         .ToList();
@@ -684,11 +753,15 @@ public class ItemPersistenceService : IItemPersistenceService
                     foreach (var linkedChild in folder.LinkedChildren)
                     {
                         var childItemId = linkedChild.ItemId;
-                        if (!childItemId.HasValue || childItemId.Value.IsEmpty())
+                        if (!childItemId.HasValue || !knownRecordIds.Contains(childItemId.Value))
                         {
                             if (!string.IsNullOrEmpty(linkedChild.Path) && pathToIdMap.TryGetValue(linkedChild.Path, out var resolvedId))
                             {
                                 childItemId = resolvedId;
+                            }
+                            else if (Guid.TryParse(linkedChild.LibraryItemId, out var libraryItemId) && !libraryItemId.IsEmpty())
+                            {
+                                childItemId = libraryItemId;
                             }
                         }
 #pragma warning restore CS0618
@@ -716,6 +789,11 @@ public class ItemPersistenceService : IItemPersistenceService
                             .ToHashSet()
                         : [];
 
+                    // Entries waiting for a moved file keep their places.
+                    var reserved = context.DetachedLinkedChildren
+                        .Where(e => e.ParentId.Equals(item.Item.Id))
+                        .Select(e => e.SortOrder)
+                        .ToHashSet();
                     var sortOrder = 0;
                     foreach (var (linkedChild, childId) in resolvedChildren)
                     {
@@ -727,6 +805,11 @@ public class ItemPersistenceService : IItemPersistenceService
                                 item.Item.Id,
                                 childId);
                             continue;
+                        }
+
+                        while (reserved.Contains(sortOrder))
+                        {
+                            sortOrder++;
                         }
 
                         context.LinkedChildren.Add(new LinkedChildEntity()

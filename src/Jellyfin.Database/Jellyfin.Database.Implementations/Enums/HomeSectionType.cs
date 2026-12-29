@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-22.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-22, 2026-12-24, 2026-12-27.
 namespace Jellyfin.Database.Implementations.Enums;
 
 /// <summary>

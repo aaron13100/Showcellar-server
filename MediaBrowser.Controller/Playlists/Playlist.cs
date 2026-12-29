@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-28.
 #nullable disable
 
 #pragma warning disable CS1591
@@ -159,6 +160,18 @@ namespace MediaBrowser.Controller.Playlists
         public IReadOnlyList<Tuple<LinkedChild, BaseItem>> GetManageableItems()
         {
             return GetLinkedChildrenInfos();
+        }
+
+        /// <summary>
+        /// Gets the entries a user may open, in playlist order.
+        /// Positions a user sends refer to this list, so showing and moving entries must both use it.
+        /// </summary>
+        /// <param name="user">The user, or <c>null</c> for every entry.</param>
+        /// <returns>The entries the user's library access and parental limit allow.</returns>
+        public IReadOnlyList<Tuple<LinkedChild, BaseItem>> GetManageableItems(User user)
+        {
+            var items = GetManageableItems();
+            return user is null ? items : items.Where(i => i.Item2.IsVisibleStandalone(user)).ToArray();
         }
 
         private IReadOnlyList<BaseItem> GetPlayableItems(User user, InternalItemsQuery query)

@@ -1,7 +1,7 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
 using System;
 using System.Collections.Generic;
 using Jellyfin.Data.Enums;
-using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Model.Dto;
 
@@ -72,15 +72,15 @@ public interface IItemCountService
     /// Batch-fetches played and total counts for multiple folder items.
     /// </summary>
     /// <param name="folderIds">The list of folder item IDs to get counts for.</param>
-    /// <param name="user">The user for access filtering and played status.</param>
+    /// <param name="filter">The query with the user. Library folders set on it limit which linked items count.</param>
     /// <returns>Dictionary mapping folder ID to (Played count, Total count).</returns>
-    Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, User user);
+    Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, InternalItemsQuery filter);
 
     /// <summary>
     /// Batch-fetches child counts for multiple parent folders.
     /// </summary>
     /// <param name="parentIds">The list of parent folder IDs.</param>
-    /// <param name="userId">The user ID for access filtering.</param>
+    /// <param name="filter">The query with the user, or null to count everything. Library folders set on it limit which linked items count.</param>
     /// <returns>Dictionary mapping parent ID to child count.</returns>
-    Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, Guid? userId);
+    Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, InternalItemsQuery? filter);
 }

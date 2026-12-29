@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-10.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-10, 2026-12-24, 2026-12-27.
 #nullable disable
 
 #pragma warning disable CA1002, CS1591

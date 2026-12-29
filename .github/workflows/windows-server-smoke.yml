@@ -1,0 +1,109 @@
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
+name: Windows server smoke
+
+on:
+  push:
+    branches:
+      - master
+      - 'ci/windows-server/**'
+
+permissions:
+  contents: read
+
+env:
+  WEB_REF: 75cb5cfe4ba0af4cca166274778a313454916b19
+
+jobs:
+  publish:
+    name: Publish win-x64 on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          path: server
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: aaron13100/Showcellar
+          ref: ${{ env.WEB_REF }}
+          persist-credentials: false
+          path: web
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Publish the Windows server
+        working-directory: server
+        run: |
+          dotnet publish Jellyfin.Server/SlopTank.Server.csproj -c Release -r win-x64 \
+            --self-contained true -o "$RUNNER_TEMP/windows-payload/server"
+          test -f "$RUNNER_TEMP/windows-payload/server/jellyfin.exe"
+      - name: Build the public web client
+        working-directory: web
+        run: |
+          npm ci
+          npm run build:production
+          mv dist "$RUNNER_TEMP/windows-payload/web"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-payload
+          path: ${{ runner.temp }}/windows-payload
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: First setup, playback and launcher stop
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-payload
+          path: ${{ runner.temp }}/windows-payload
+      - name: Install the pinned browser driver
+        shell: pwsh
+        run: npm install --prefix "$env:RUNNER_TEMP/browser" --no-save --no-audit --no-fund @playwright/test@1.61.1
+      - name: Get upstream FFmpeg for the smoke test
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP ffmpeg.zip
+          $destination = Join-Path $env:RUNNER_TEMP ffmpeg
+          Invoke-WebRequest -Uri 'https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_win64-clang-gpl.zip' -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash
+          if ($actual -ne 'b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d') {
+            throw "Unexpected FFmpeg archive hash: $actual"
+          }
+          Expand-Archive -Path $archive -DestinationPath $destination
+          $ffmpeg = @(Get-ChildItem -Path $destination -Recurse -File -Filter ffmpeg.exe)
+          if ($ffmpeg.Count -ne 1 -or !(Test-Path (Join-Path $ffmpeg[0].DirectoryName ffprobe.exe))) {
+            throw 'The Windows FFmpeg archive must contain one ffmpeg.exe beside ffprobe.exe'
+          }
+          "SMOKE_FFMPEG=$($ffmpeg[0].FullName)" >> $env:GITHUB_ENV
+      - name: Run the Windows server smoke
+        shell: pwsh
+        env:
+          SLOPTANK_EXIT_WITH_PARENT: '1'
+        run: |
+          $env:NODE_PATH = Join-Path $env:RUNNER_TEMP browser/node_modules
+          $payload = Join-Path $env:RUNNER_TEMP windows-payload
+          python -u apps/windows/smoke-server.py --server "$payload/server/jellyfin.exe" `
+            --web "$payload/web" --ffmpeg "$env:SMOKE_FFMPEG" `
+            --work-dir "$env:RUNNER_TEMP/windows-smoke"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-smoke-evidence
+          path: |
+            ${{ runner.temp }}/windows-smoke/server.log
+            ${{ runner.temp }}/windows-smoke/browser-journey.json
+            ${{ runner.temp }}/windows-smoke/*.png
+          retention-days: 7

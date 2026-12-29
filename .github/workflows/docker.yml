@@ -1,15 +1,170 @@
-# SlopTank modification notice: added or changed by SlopTank on 2026-12-26.
-name: Container FFmpeg
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-26, 2026-12-29.
+name: Container Images
 
 on:
   push:
-    branches: [build-linux-ffmpeg]
+    branches: [build-linux-ffmpeg, 'build-linux-container/**']
   workflow_dispatch:
+    inputs:
+      ffmpeg_run_id:
+        description: Reuse the FFmpeg inputs from a successful matching run
+        type: string
+      publish:
+        description: Publish release tags from master
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  IMAGE: ghcr.io/aaron13100/showcellar
 
 jobs:
+  inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ffmpeg_run_id: ${{ steps.inputs.outputs.ffmpeg_run_id }}
+      web_ref: ${{ steps.inputs.outputs.web_ref }}
+      version: ${{ steps.inputs.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve release pins and an optional FFmpeg receipt
+        id: inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FFMPEG_RUN_ID: ${{ inputs.ffmpeg_run_id }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            [[ "$GITHUB_REPOSITORY@$GITHUB_REF" == aaron13100/Showcellar-server@refs/heads/master ]]
+          fi
+          if [[ "$GITHUB_REF_NAME" == build-linux-container/* ]]; then
+            FFMPEG_RUN_ID=${GITHUB_REF_NAME#build-linux-container/}
+            [[ "$FFMPEG_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          fi
+          bash apps/docker/build-inputs.sh "$FFMPEG_RUN_ID"
+
+  images:
+    needs: [inputs, verify, ffmpeg]
+    if: >-
+      ${{ !cancelled() && github.ref_name != 'build-linux-ffmpeg'
+          && needs.inputs.result == 'success'
+          && (needs.verify.result == 'success'
+              || (needs.ffmpeg.result == 'skipped' && needs.verify.result == 'skipped'
+                  && needs.inputs.outputs.ffmpeg_run_id != '')) }}
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.inputs.outputs.version }}
+      WEB_REF: ${{ needs.inputs.outputs.web_ref }}
+      FFMPEG_RUN_ID: ${{ needs.inputs.outputs.ffmpeg_run_id || github.run_id }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aaron13100/Showcellar
+          ref: ${{ env.WEB_REF }}
+          path: player
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-packages
+          path: ${{ runner.temp }}/ffmpeg-packages
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FFMPEG_RUN_ID }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-sources
+          path: ${{ runner.temp }}/ffmpeg-sources
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FFMPEG_RUN_ID }}
+      - name: Build and verify the native images
+        shell: bash
+        run: |
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          context=$(mktemp -d "$RUNNER_TEMP/showcellar-context.XXXXXX")
+          git archive --format=tar HEAD > "$context/server.tar"
+          git -C player archive --format=tar HEAD > "$context/web.tar"
+          test "$(git get-tar-commit-id < "$context/server.tar")" = "$GITHUB_SHA"
+          test "$(git get-tar-commit-id < "$context/web.tar")" = "$WEB_REF"
+          node_version=$(cat player/.nvmrc)
+          [[ "$node_version" =~ ^[0-9]+([.][0-9]+){0,2}$ ]]
+
+          package=("$RUNNER_TEMP/ffmpeg-packages"/jellyfin-ffmpeg8_*_"${ARCH}".deb)
+          test "${#package[@]}" = 1
+          test "$(dpkg-deb -f "${package[0]}" Architecture)" = "$ARCH"
+          cp "${package[0]}" "$context/ffmpeg.deb"
+          mkdir "$context/ffmpeg-sources"
+          for file in "$RUNNER_TEMP/ffmpeg-sources/"*; do
+            if [[ -f "$file" ]]; then cp "$file" "$context/ffmpeg-sources/"; fi
+          done
+          cp -r "$RUNNER_TEMP/ffmpeg-sources/$ARCH" "$context/ffmpeg-sources/"
+          cp apps/docker/{debian-sources,intel-opencl}.sh "$context/"
+          tag="build-$GITHUB_RUN_ID-$ARCH"
+          build_args=(
+            --load --platform "linux/$ARCH" --provenance=false -f apps/docker/Dockerfile
+            --build-arg "NODE_VERSION=$node_version" --build-arg "SERVER_REF=$GITHUB_SHA"
+            --build-arg "WEB_REF=$WEB_REF" --build-arg "RELEASE_VERSION=$VERSION"
+            --build-arg "FFMPEG_RUN_ID=$FFMPEG_RUN_ID"
+          )
+          docker buildx build "${build_args[@]}" --target runtime -t "$IMAGE:$tag" "$context"
+          docker buildx build "${build_args[@]}" --target source -t "$IMAGE-source:$tag" "$context"
+          docker image inspect --format '{{.Id}} {{join .RepoTags ", "}}' "$IMAGE:$tag" "$IMAGE-source:$tag"
+          bash apps/docker/smoke.sh "$IMAGE:$tag" "$IMAGE-source:$tag" "$ARCH" "$VERSION"
+      - name: Stage the qualified images in GHCR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash apps/docker/registry.sh preflight
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          tag="build-$GITHUB_RUN_ID-$ARCH"
+          docker push "$IMAGE-source:$tag"
+          docker push "$IMAGE:$tag"
+          bash apps/docker/registry.sh preflight
+
+  assemble:
+    needs: [inputs, images]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.inputs.outputs.version }}
+      PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Join and verify both image indexes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash apps/docker/registry.sh preflight
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash apps/docker/registry.sh assemble
+          bash apps/docker/registry.sh preflight
+
   verify:
     needs: ffmpeg
     strategy:
@@ -51,6 +206,8 @@ jobs:
           grep -c -- '-->' subtitles.srt
 
   ffmpeg:
+    needs: inputs
+    if: needs.inputs.outputs.ffmpeg_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 280
     steps:

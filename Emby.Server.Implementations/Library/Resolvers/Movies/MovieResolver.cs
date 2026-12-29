@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-29.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-29, 2026-12-24, 2026-12-27.
 #nullable disable
 
 using System;

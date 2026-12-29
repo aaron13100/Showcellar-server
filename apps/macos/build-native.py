@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-19, 2026-12-21, 2026-12-23, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-19, 2026-12-21, 2026-12-23, 2026-12-24, 2026-12-27.
 """Build one native release tree from a public Showcellar-server source checkout."""
 
 from __future__ import annotations
@@ -208,7 +208,7 @@ def build(output: Path, rid: str, *, preparation_addon: Path | None = None,
     if import_addon is not None:
         build_first_run_setup(output, rid, import_addon)
     run([sys.executable, "apps/macos/fetch-components.py",
-         "--output", str(output / "upstream")], root, 600)
+         "--output", str(output / "upstream")], root, 1200)
     for component in ("jellyfin", "svg-rasterizer/svg-rasterizer"):
         run(["lipo", str(output / "Server" / component), "-verify_arch", expected_machine], root, 30)
 

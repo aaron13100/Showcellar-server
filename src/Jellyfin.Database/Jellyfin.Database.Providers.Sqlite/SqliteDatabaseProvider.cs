@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-09-24, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-05.
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-24, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-04, 2026-11-15, 2026-12-05, 2026-12-24, 2026-12-27.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -26,6 +26,7 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
     private readonly IApplicationPaths _applicationPaths;
     private readonly ILogger<SqliteDatabaseProvider> _logger;
     private string? _databasePath;
+    private PragmaConnectionInterceptor? _pragmaConnectionInterceptor;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SqliteDatabaseProvider"/> class.
@@ -117,6 +118,16 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
         // Log SQLite connection parameters
         _logger.LogInformation("SQLite connection string: {ConnectionString}", connectionString);
 
+        var pragmaConnectionInterceptor = new PragmaConnectionInterceptor(
+            _logger,
+            GetOption<int?>(customOptions, "cacheSize", e => int.Parse(e, CultureInfo.InvariantCulture)),
+            GetOption(customOptions, "lockingmode", e => e, () => "NORMAL")!,
+            GetOption(customOptions, "journalsizelimit", int.Parse, () => 134_217_728),
+            GetOption(customOptions, "tempstoremode", int.Parse, () => 2),
+            GetOption(customOptions, "syncmode", int.Parse, () => 1),
+            customOptions?.Where(e => e.Key.StartsWith("#PRAGMA:", StringComparison.OrdinalIgnoreCase)).ToDictionary(e => e.Key["#PRAGMA:".Length..], e => e.Value) ?? []);
+        _pragmaConnectionInterceptor = pragmaConnectionInterceptor;
+
         options
             .UseSqlite(
                 connectionString,
@@ -126,14 +137,7 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
                 warnings.Ignore(RelationalEventId.NonTransactionalMigrationOperationWarning)
                     .Ignore(RelationalEventId.MultipleCollectionIncludeWarning))
             .AddInterceptors(
-                new PragmaConnectionInterceptor(
-                    _logger,
-                    GetOption<int?>(customOptions, "cacheSize", e => int.Parse(e, CultureInfo.InvariantCulture)),
-                    GetOption(customOptions, "lockingmode", e => e, () => "NORMAL")!,
-                    GetOption(customOptions, "journalsizelimit", int.Parse, () => 134_217_728),
-                    GetOption(customOptions, "tempstoremode", int.Parse, () => 2),
-                    GetOption(customOptions, "syncmode", int.Parse, () => 1),
-                    customOptions?.Where(e => e.Key.StartsWith("#PRAGMA:", StringComparison.OrdinalIgnoreCase)).ToDictionary(e => e.Key["#PRAGMA:".Length..], e => e.Value) ?? []),
+                pragmaConnectionInterceptor,
                 new SqlitePooledHandleGuardInterceptor(_logger));
 
         var enableSensitiveDataLogging = GetOption(customOptions, "EnableSensitiveDataLogging", e => e.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase), () => false);
@@ -141,6 +145,77 @@ public sealed class SqliteDatabaseProvider : IJellyfinDatabaseProvider
         {
             options.EnableSensitiveDataLogging(enableSensitiveDataLogging);
             _logger.LogInformation("EnableSensitiveDataLogging is enabled on SQLite connection");
+        }
+    }
+
+    /// <summary>
+    /// Checkpoints the write-ahead log on its own connection for the running host.
+    /// </summary>
+    /// <param name="contextFactory">The configured database context factory.</param>
+    /// <param name="stoppingToken">A token that ends checkpointing when the host stops.</param>
+    /// <returns>A task representing the lifetime of the checkpointer.</returns>
+    public async Task RunPassiveWalCheckpointsAsync(IDbContextFactory<JellyfinDbContext> contextFactory, CancellationToken stoppingToken)
+    {
+        if (_pragmaConnectionInterceptor is not { SupportsBackgroundCheckpointing: true } pragmaInterceptor)
+        {
+            return;
+        }
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        do
+        {
+            try
+            {
+                await CheckpointUntilStoppedAsync(contextFactory, pragmaInterceptor, timer, stoppingToken).ConfigureAwait(false);
+                return;
+            }
+            catch (SqliteException ex)
+            {
+                _logger.LogWarning(ex, "SQLite background WAL checkpoint failed. New SQLite checkouts will use automatic checkpoints until the next attempt");
+            }
+        }
+        while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
+    }
+
+    private static async Task CheckpointUntilStoppedAsync(
+        IDbContextFactory<JellyfinDbContext> contextFactory,
+        PragmaConnectionInterceptor pragmaInterceptor,
+        PeriodicTimer timer,
+        CancellationToken stoppingToken)
+    {
+        var context = await contextFactory.CreateDbContextAsync(stoppingToken).ConfigureAwait(false);
+        await using var contextLifetime = context.ConfigureAwait(false);
+        await context.Database.OpenConnectionAsync(stoppingToken).ConfigureAwait(false);
+        var command = context.Database.GetDbConnection().CreateCommand();
+        await using var commandLifetime = command.ConfigureAwait(false);
+
+        command.CommandText = "PRAGMA main.journal_mode;";
+        if (!string.Equals(await command.ExecuteScalarAsync(stoppingToken).ConfigureAwait(false) as string, "wal", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        command.CommandText = "PRAGMA main.locking_mode;";
+        if (!string.Equals(await command.ExecuteScalarAsync(stoppingToken).ConfigureAwait(false) as string, "normal", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        // Take over only after a configured connection can run a checkpoint.
+        // PASSIVE leaves frames needed by current readers for a later tick.
+        command.CommandText = "PRAGMA main.wal_checkpoint(PASSIVE);";
+        await command.ExecuteNonQueryAsync(stoppingToken).ConfigureAwait(false);
+        pragmaInterceptor.SetBackgroundCheckpointing(true);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                await command.ExecuteNonQueryAsync(stoppingToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            pragmaInterceptor.SetBackgroundCheckpointing(false);
         }
     }
 

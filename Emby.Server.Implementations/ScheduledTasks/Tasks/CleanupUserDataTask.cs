@@ -1,3 +1,4 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -64,6 +65,9 @@ public class CleanupUserDataTask : IScheduledTask
             _logger.LogInformation("{NoDetached} are older then {Limit} days.", detachedUserData.Count(), LimitDays);
 
             await detachedUserData.ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
+            await dbContext.DetachedLinkedChildren.Where(e => e.DateCreated < userDataDate)
+                .ExecuteDeleteAsync(cancellationToken)
+                .ConfigureAwait(false);
         }
 
         progress.Report(100);

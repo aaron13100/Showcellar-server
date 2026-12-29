@@ -1,6 +1,9 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-27.
+using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +24,9 @@ public class PragmaConnectionInterceptor : DbConnectionInterceptor
     private readonly int _tempStoreMode;
     private readonly int _syncMode;
     private readonly IDictionary<string, string> _customPragma;
+    private readonly string _withAutomaticCheckpoint;
+    private readonly string _withoutAutomaticCheckpoint;
+    private volatile bool _backgroundCheckpointing;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PragmaConnectionInterceptor"/> class.
@@ -42,11 +48,23 @@ public class PragmaConnectionInterceptor : DbConnectionInterceptor
         _syncMode = syncMode;
         _customPragma = customPragma;
 
-        InitialCommand = BuildCommandText();
-        _logger.LogInformation("SQLITE connection pragma command set to: \r\n{PragmaCommand}", InitialCommand);
+        var hasCustomCheckpoint = customPragma.Keys.Any(key => IsPragma(key, "wal_autocheckpoint"));
+        SupportsBackgroundCheckpointing = !hasCustomCheckpoint
+            && !IsExclusive(lockingMode)
+            && !customPragma.Any(option => IsPragma(option.Key, "locking_mode") && IsExclusive(option.Value));
+        var initialCommand = BuildCommandText();
+        // Microsoft.Data.Sqlite pools native handles by connection string. A new
+        // checkout can inherit the previous owner's PRAGMA, even across hosts.
+        _withAutomaticCheckpoint = hasCustomCheckpoint ? initialCommand : initialCommand + "PRAGMA wal_autocheckpoint=1000;";
+        _withoutAutomaticCheckpoint = SupportsBackgroundCheckpointing ? initialCommand + "PRAGMA wal_autocheckpoint=0;" : _withAutomaticCheckpoint;
+        _logger.LogInformation("SQLITE connection pragma command set to: \r\n{PragmaCommand}", _withAutomaticCheckpoint);
     }
 
-    private string? InitialCommand { get; set; }
+    internal bool SupportsBackgroundCheckpointing { get; }
+
+    private string CommandText => _backgroundCheckpointing ? _withoutAutomaticCheckpoint : _withAutomaticCheckpoint;
+
+    internal void SetBackgroundCheckpointing(bool enabled) => _backgroundCheckpointing = enabled;
 
     /// <inheritdoc/>
     public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
@@ -56,7 +74,7 @@ public class PragmaConnectionInterceptor : DbConnectionInterceptor
         using (var command = connection.CreateCommand())
         {
 #pragma warning disable CA2100 // Review SQL queries for security vulnerabilities
-            command.CommandText = InitialCommand;
+            command.CommandText = CommandText;
 #pragma warning restore CA2100 // Review SQL queries for security vulnerabilities
             command.ExecuteNonQuery();
         }
@@ -71,11 +89,17 @@ public class PragmaConnectionInterceptor : DbConnectionInterceptor
         await using (command.ConfigureAwait(false))
         {
 #pragma warning disable CA2100 // Review SQL queries for security vulnerabilities
-            command.CommandText = InitialCommand;
+            command.CommandText = CommandText;
 #pragma warning restore CA2100 // Review SQL queries for security vulnerabilities
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static bool IsPragma(string key, string name)
+        => key.AsSpan(key.LastIndexOf('.') + 1).Trim().Trim("\"'`[]").Equals(name, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsExclusive(string value)
+        => value.AsSpan().Trim().Trim("\"'`[]").Equals("exclusive", StringComparison.OrdinalIgnoreCase);
 
     private string BuildCommandText()
     {

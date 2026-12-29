@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-25.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -343,7 +343,7 @@ public static class PlaybackPreparationContractValidator
             PlaybackPreparationContract.NeedsPreparationOutcome => reasonCode == "work_required",
             PlaybackPreparationContract.UnprobeableOutcome => reasonCode == "planner_unprobeable",
             PlaybackPreparationContract.RefusedOutcome => reasonCode is "contract_refused" or "authority_refused",
-            PlaybackPreparationContract.ErrorOutcome => reasonCode == "planner_error",
+            PlaybackPreparationContract.ErrorOutcome => reasonCode is "planner_error" or PlaybackPreparationContract.TemporarilyRefusedReason,
             _ => false
         };
     }

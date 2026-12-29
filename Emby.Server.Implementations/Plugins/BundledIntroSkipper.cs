@@ -1,7 +1,8 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-04, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-04, 2026-11-15, 2026-12-27, 2026-12-28.
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Model.Plugins;
 using Microsoft.Extensions.Logging;
@@ -9,14 +10,15 @@ using Microsoft.Extensions.Logging;
 namespace Emby.Server.Implementations.Plugins
 {
     /// <summary>
-    /// Installs the packaged Intro Skipper plugin on a clean server profile.
+    /// Installs the packaged Intro Skipper plugin on first run or over the active copy shipped in Showcellar 0.2.0.
     /// </summary>
     internal static class BundledIntroSkipper
     {
-        private const string PluginId = "c83d86bb-a1e0-4c35-a113-e2101cf4ee6b";
         private const string PluginName = "Intro Skipper";
         private const string AssemblyName = "IntroSkipper.dll";
         private const string ConfigurationFileName = "IntroSkipper.xml";
+
+        private const string ShippedAssemblySha256 = "F5C10F3453D48BFA210C6C487C67FC3EE7CE4C96C51121B2A6608F8A923399E8";
 
         private const string DefaultConfiguration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
             + "<PluginConfiguration>\n"
@@ -26,18 +28,19 @@ namespace Emby.Server.Implementations.Plugins
             + "  <ScanIntroduction>true</ScanIntroduction>\n"
             + "</PluginConfiguration>\n";
 
+        private static readonly Guid PluginId = new Guid("c83d86bb-a1e0-4c35-a113-e2101cf4ee6b");
+
         /// <summary>
-        /// Copies the bundled plugin into the profile if no version is already installed.
+        /// Stages the bundled plugin before normal discovery selects the newest version.
         /// </summary>
         /// <param name="pluginsPath">The plugin discovery directory.</param>
-        /// <param name="plugins">The plugins discovered during startup.</param>
+        /// <param name="setupCompleted">Whether a missing plugin should stay uninstalled.</param>
         /// <param name="loadManifest">The server's standard plugin manifest loader.</param>
         /// <param name="logger">The plugin manager logger.</param>
         /// <param name="sourcePathOverride">An optional fully qualified bundled plugin path.</param>
-        /// <returns><c>true</c> when a new plugin directory was published.</returns>
-        internal static bool InstallIfNeeded(
+        internal static void InstallIfNeeded(
             string pluginsPath,
-            System.Collections.Generic.IReadOnlyCollection<LocalPlugin> plugins,
+            bool setupCompleted,
             Func<string, LocalPlugin> loadManifest,
             ILogger logger,
             string? sourcePathOverride = null)
@@ -55,26 +58,34 @@ namespace Emby.Server.Implementations.Plugins
                     throw new DirectoryNotFoundException($"Bundled plugin directory was not found: {sourcePath}");
                 }
 
-                return false;
+                return;
             }
 
             try
             {
-                if (plugins.Any(plugin => plugin.Id.Equals(Guid.Parse(PluginId))) || HasInstalledPlugin(pluginsPath, loadManifest))
+                // Discovery groups versions by name and removes older directories. Respect
+                // other installations, including disabled copies, before that cleanup runs.
+                var installed = Directory.Exists(pluginsPath)
+                    ? Directory.EnumerateDirectories(pluginsPath)
+                        .Select(loadManifest)
+                        .Where(plugin => plugin.Id.Equals(PluginId) || string.Equals(plugin.Name, PluginName, StringComparison.OrdinalIgnoreCase))
+                        .ToArray()
+                    : Array.Empty<LocalPlugin>();
+                if (installed.Length > 1
+                    || (installed.Length == 0 && setupCompleted)
+                    || (installed.Length == 1 && !IsShippedCopy(installed[0])))
                 {
-                    return false;
+                    return;
                 }
 
                 var sourcePlugin = loadManifest(sourcePath);
                 ValidateBundle(sourcePath, sourcePlugin);
-
-                var pluginVersion = sourcePlugin.Manifest.Version;
-                if (!Version.TryParse(pluginVersion, out _))
+                if (installed.Length == 1 && sourcePlugin.Version <= installed[0].Version)
                 {
-                    throw new InvalidDataException($"Bundled plugin version is invalid: {pluginVersion}");
+                    return;
                 }
 
-                var destinationPath = Path.Combine(pluginsPath, PluginName + "_" + pluginVersion);
+                var destinationPath = Path.Combine(pluginsPath, PluginName + "_" + sourcePlugin.Manifest.Version);
                 var profilePath = Directory.GetParent(Path.GetFullPath(pluginsPath))?.FullName
                     ?? throw new InvalidOperationException($"Plugin directory has no profile parent: {pluginsPath}");
                 var stagingPath = Path.Combine(profilePath, ".intro-skipper-stage-" + Guid.NewGuid().ToString("N"));
@@ -82,10 +93,13 @@ namespace Emby.Server.Implementations.Plugins
                 try
                 {
                     CopyDirectory(sourcePath, stagingPath);
-                    SeedConfiguration(Path.Combine(pluginsPath, "configurations", ConfigurationFileName), logger);
+                    if (installed.Length == 0)
+                    {
+                        SeedConfiguration(Path.Combine(pluginsPath, "configurations", ConfigurationFileName), logger);
+                    }
+
                     Directory.CreateDirectory(pluginsPath);
                     Directory.Move(stagingPath, destinationPath);
-                    return true;
                 }
                 finally
                 {
@@ -115,20 +129,26 @@ namespace Emby.Server.Implementations.Plugins
             }
         }
 
-        private static bool HasInstalledPlugin(string pluginsPath, Func<string, LocalPlugin> loadManifest)
+        private static bool IsShippedCopy(LocalPlugin plugin)
         {
-            if (!Directory.Exists(pluginsPath))
+            var assembly = Path.Combine(plugin.Path, AssemblyName);
+            if (!plugin.Id.Equals(PluginId)
+                || !string.Equals(plugin.Name, PluginName, StringComparison.Ordinal)
+                || plugin.Manifest.Version != "12.0.4.0"
+                || plugin.Manifest.Status != PluginStatus.Active
+                || !plugin.IsEnabledAndSupported
+                || !File.Exists(assembly))
             {
                 return false;
             }
 
-            return Directory.EnumerateDirectories(pluginsPath, "*", SearchOption.TopDirectoryOnly)
-                .Any(path => loadManifest(path).Id.Equals(Guid.Parse(PluginId)));
+            using var stream = File.OpenRead(assembly);
+            return Convert.ToHexString(SHA256.HashData(stream)) == ShippedAssemblySha256;
         }
 
         private static void ValidateBundle(string sourcePath, LocalPlugin plugin)
         {
-            if (!plugin.Id.Equals(Guid.Parse(PluginId)))
+            if (!plugin.Id.Equals(PluginId))
             {
                 throw new InvalidDataException($"Bundled plugin GUID is unexpected: {plugin.Id}");
             }

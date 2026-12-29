@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-20, 2026-12-21.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-20, 2026-12-21, 2026-12-24, 2026-12-27.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -172,8 +172,20 @@ public sealed class ExternalSubtitleProvider : ISubtitleProvider
         {
             var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
             var error = process.StandardError.ReadToEndAsync(timeout.Token);
-            await process.StandardInput.WriteAsync((standardInput ?? string.Empty).AsMemory(), timeout.Token).ConfigureAwait(false);
-            process.StandardInput.Close();
+            try
+            {
+                var input = process.StandardInput;
+                // Release the pipe even when writing fails before the writer closes it.
+                using var inputPipe = input.BaseStream;
+                await input.WriteAsync((standardInput ?? string.Empty).AsMemory(), timeout.Token).ConfigureAwait(false);
+                input.Close();
+            }
+            catch (IOException exception)
+            {
+                // A provider can report its result before it finishes reading the request.
+                _logger.LogDebug(exception, "Could not finish sending standard input to {Provider} for '{Operation}'", Name, arguments[0]);
+            }
+
             await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
             var text = await output.ConfigureAwait(false);
             var errorText = (await error.ConfigureAwait(false)).Trim();

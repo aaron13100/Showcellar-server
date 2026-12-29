@@ -1,13 +1,10 @@
-<!-- SlopTank modification notice: added or changed by SlopTank on 2026-07-22, 2026-07-25, 2026-12-24, 2026-12-25. -->
+<!-- SlopTank modification notice: added or changed by SlopTank on 2026-07-21, 2026-07-22, 2026-09-08, 2026-09-09, 2026-09-19, 2026-10-14, 2026-10-31, 2026-11-13, 2026-11-15, 2026-12-24. -->
 <h1 align="center">Showcellar Server</h1>
-<h3 align="center">The backend for your personal media tank</h3>
+<h3 align="center">A customized media server based on <a href="https://jellyfin.org">Jellyfin</a></h3>
 
 ---
 
 <p align="center">
-<img alt="Showcellar logo" src=".github/sloptank-mark.svg" width="160"/>
-<br/>
-<br/>
 <a href="https://github.com/aaron13100/Showcellar-server/blob/master/LICENSE">
 <img alt="GPL 2.0 License" src="https://img.shields.io/github/license/aaron13100/Showcellar-server.svg"/>
 </a>
@@ -18,47 +15,125 @@
 
 ---
 
-Showcellar Server manages and streams personal media to Showcellar and other compatible clients.
-Everyone is welcome to contribute, including contributors using AI-assisted development tools.
+Showcellar Server is a customized media-server backend derived from the
+[upstream Jellyfin server](https://github.com/jellyfin/jellyfin). Jellyfin is
+a free-software media system descended from Emby 3.5.2; Showcellar retains that
+history and the notices and copyrights of the upstream copyright holders. The
+Showcellar name and fork-specific changes do not imply endorsement by Jellyfin.
+Showcellar was called SlopTank until December 2026; older releases, notices and some internal names still use that name.
 
-Showcellar Server is an independent fork based on
-[Jellyfin](https://github.com/jellyfin/jellyfin). It is not affiliated with, endorsed by, or
-supported by the Jellyfin project. Jellyfin remains credited as the upstream project under the
-terms of the repository's GPL-2.0 license.
+The canonical public source repositories are
+[Showcellar-server](https://github.com/aaron13100/Showcellar-server) for this
+backend and [Showcellar](https://github.com/aaron13100/Showcellar) for its web
+client. Use the [Showcellar-server issue tracker](https://github.com/aaron13100/Showcellar-server/issues)
+for fork-specific defects or source questions. Jellyfin's
+[documentation](https://jellyfin.org/docs/) remains useful for inherited
+server concepts; upstream defects and contributions should follow Jellyfin's
+own repository and contribution process.
 
-The matching web client lives at
-[aaron13100/Showcellar](https://github.com/aaron13100/Showcellar).
+---
+
+## Showcellar Server
+
+This repository contains Showcellar's backend source. It is maintained as a
+fork of Jellyfin rather than as one of the projects in the Jellyfin GitHub
+organization. See `DISTRIBUTION-SOURCE.md` for the source/artifact contract,
+`LICENSE-ELECTION.md` for the narrowly scoped election covering Showcellar's
+own contributions, and `LICENSE` for the distributed GPLv2 text.
 
 ## Server Development
 
-These instructions will help you get set up with a local development environment in order to contribute to this repository. Before you start, please be sure to completely read our [guidelines on development contributions](https://jellyfin.org/docs/general/contributing/development.html). Note that this project is supported on all major operating systems except FreeBSD, which is still incompatible.
+### Recorded media removals
+
+Explicit single-item and batch deletion record their origin when the last
+indexed version of a logical title is removed. Ordinary library cleanup records
+`Library`; an authorized deletion request records `Requested`. Issued aliases
+remain preserved. Restoring and identifying a title clears its old removal
+record. A missing file alone never establishes intentional deletion.
+
+Administrators can read `GET /Permalinks/{identifier}/Removal` or confirm a
+known historical deletion with `POST` on the same resource. The version-1 JSON
+response contains `Identifier`, `ContentId`, `LibraryItemCount`, `Status`,
+`Cause` and `RecordedAtUtc`. Status is `Indexed`, `IntentionallyDeleted`,
+`Removed` or `Unrecorded`. Indexed means database presence, not file playability.
+Unknown future causes remain visible and yield `Unrecorded`. The timestamp is
+when the removal or confirmation was recorded, not a reconstructed deletion date.
+
+Confirmation changes no files, URL or library association. It returns 404 for
+an unknown alias and 409 for an indexed title or ambiguous alias. Repeated
+confirmation preserves its first recorded timestamp. Both routes require
+administrator elevation; ordinary users cannot inspect private removal history.
+Normal user-scoped permalink resolution retains its existing visibility rules.
+
+The legacy import also preserves otherwise unmapped issued aliases when their
+recorded media kind is unambiguous. Their initial state is `Unrecorded` so an
+administrator can confirm known history without restoring media. Invalid or
+ambiguous legacy records remain explicit entries in the import report.
+A confirmed opaque removal without recorded provider metadata cannot be
+reassigned from a reused filename alone. Validated restoration and title joins
+retire empty source claims while preserving their historical rows and URLs;
+the upgrade applies the same rule to existing records. Claims with current
+items retain their existing ambiguity.
+
+These instructions set up a local development environment for this fork.
+Jellyfin's [development guide](https://jellyfin.org/docs/general/contributing/development.html)
+provides useful upstream context, but Showcellar repository paths and policies
+in this README take precedence for Showcellar work. The inherited server is
+supported on all major operating systems except FreeBSD, which remains
+incompatible.
 
 ### Prerequisites
 
 Before the project can be built, you must first install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet) on your system.
 
-Instructions to run this project from the command line are included here, but you will also need to install an IDE if you want to debug the server while it is running. Any IDE that supports .NET 6 development will work, but two options are recent versions of [Visual Studio](https://visualstudio.microsoft.com/downloads/) (at least 2022) and [Visual Studio Code](https://code.visualstudio.com/Download).
+Instructions to run this project from the command line are included here, but you will also need to install an IDE if you want to debug the server while it is running. Any IDE that supports .NET 10 development will work, but two options are recent versions of [Visual Studio](https://visualstudio.microsoft.com/downloads/) (at least 2022) and [Visual Studio Code](https://code.visualstudio.com/Download).
 
 [ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg) will also need to be installed.
 
 ### Cloning the Repository
 
-After dependencies have been installed you will need to clone a local copy of this repository. If you just want to run the server from source you can clone this repository directly, but if you are intending to contribute code changes to the project, you should [set up your own fork](https://jellyfin.org/docs/general/contributing/development.html#set-up-your-copy-of-the-repo) of the repository. The following example shows how you can clone the repository directly over HTTPS.
+After installing the dependencies, clone the canonical Showcellar server
+repository over HTTPS:
 
 ```bash
 git clone https://github.com/aaron13100/Showcellar-server.git
 ```
 
+### Installing the local notice hook
+
+SlopTank tracks a short modification notice in every changed source file.
+Install the repository-managed pre-commit hook after cloning so a staged file
+cannot lose its notice before it reaches review:
+
+```bash
+cd Showcellar-server
+git config core.hooksPath .githooks
+export SLOPTANK_MEDIA_ROOT=/path/to/mediaserver
+```
+
+The hook runs the staged check from
+`$SLOPTANK_MEDIA_ROOT/tools/check-gpl-modified-file-notices.py`. In the usual
+checkout layout, where `Showcellar-server` is next to `mediaserver`, the
+`SLOPTANK_MEDIA_ROOT` setting can be omitted. The hook does not replace the
+promotion audit, which checks the committed tree. `git commit --no-verify`
+remains available for emergencies; the promotion audit is the backstop for a
+bypassed local hook.
+
 ### Installing the Web Client
 
-The server is configured to host the static files required for the [web client](https://github.com/jellyfin/jellyfin-web) in addition to serving the backend by default. Before you can run the server, you will need to get a copy of the web client since they are not included in this repository directly.
+The server is configured to host the static files required for the
+[Showcellar web client](https://github.com/aaron13100/Showcellar) in addition to
+serving the backend by default. The web client is not included in this
+repository.
 
 Note that it is recommended for development to [host the web client separately](#hosting-the-web-client-separately) from the web server with some additional configuration, in which case you can skip this step.
 
 There are two options to get the files for the web client.
 
-1. Build them from source following the instructions on the [jellyfin-web repository](https://github.com/jellyfin/jellyfin-web)
-2. Get the pre-built files from an existing installation of the server. For example, with a Windows server installation the client files are located at `C:\Program Files\Jellyfin\Server\jellyfin-web`
+1. Build it from source following the instructions in the [Showcellar repository](https://github.com/aaron13100/Showcellar).
+2. Use the web artifact supplied with the matching Showcellar distribution.
+   Do not silently substitute an upstream Jellyfin web artifact: its source
+   and identity would not match the Showcellar distribution manifest.
 
 ### Running The Server
 
@@ -78,11 +153,13 @@ After the required extensions are installed, you can run the server by pressing 
 
 #### Running From the Command Line
 
-To run the server from the command line you can use the `dotnet run` command. The example below shows how to do this if you have cloned the repository into a directory named `jellyfin` (the default directory name) and should work on all operating systems.
+To run the server from the command line you can use the `dotnet run` command.
+The example below assumes the default clone directory names and works on all
+operating systems.
 
 ```bash
-cd jellyfin                          # Move into the repository directory
-dotnet run --project Jellyfin.Server --webdir /absolute/path/to/jellyfin-web/dist # Run the server startup project
+cd Showcellar-server
+dotnet run --project Jellyfin.Server --webdir /absolute/path/to/Showcellar/dist
 ```
 
 A second option is to build the project and then run the resulting executable file directly. When running the executable directly you can easily add command line options. Add the `--help` flag to list details on all the supported command line options.
@@ -138,7 +215,10 @@ The following sections describe some more advanced scenarios for running the ser
 
 #### Hosting The Web Client Separately
 
-It is not necessary to host the frontend web client as part of the backend server. Hosting these two components separately may be useful for frontend developers who would prefer to host the client in a separate webpack development server for a tighter development loop. See the [jellyfin-web](https://github.com/jellyfin/jellyfin-web#getting-started) repo for instructions on how to do this.
+It is not necessary to host the frontend web client as part of the backend
+server. Hosting these two components separately may be useful for frontend
+development. See the [Showcellar web client](https://github.com/aaron13100/Showcellar)
+for its current development instructions.
 
 To instruct the server not to host the web content, there is a `nowebclient` configuration flag that must be set. This can be specified using the command line
 switch `--nowebclient` or the environment variable `JELLYFIN_NOWEBCONTENT=true`.

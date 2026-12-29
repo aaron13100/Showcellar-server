@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-07-26, 2026-08-03, 2026-09-06, 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-08, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-14, 2026-12-20, 2026-12-23, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-26, 2026-08-03, 2026-09-06, 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-08, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-14, 2026-12-20, 2026-12-23, 2026-12-24, 2026-12-26, 2026-12-27.
 using System;
 using System.Globalization;
 using System.IO;
@@ -165,6 +165,7 @@ namespace Jellyfin.Server
             services.AddHostedService<RecordingNotifier>();
             services.AddHostedService<DeviceAccessHost>();
             services.AddHostedService<ImportSubtitlePrecomputeService>();
+            services.AddHostedService<SqliteWalCheckpointService>();
         }
 
         /// <summary>
@@ -226,6 +227,10 @@ namespace Jellyfin.Server
                     // subtitles octopus requires .data, .mem files.
                     extensionProvider.Mappings.Add(".data", MediaTypeNames.Application.Octet);
                     extensionProvider.Mappings.Add(".mem", MediaTypeNames.Application.Octet);
+                    // Before the default-files step: that one asks the drive whether every /web request names a folder.
+                    mainApp.UseMiddleware<ImmutableWebAssetMiddleware>(
+                        new PhysicalFileProvider(_serverConfigurationManager.ApplicationPaths.WebPath),
+                        extensionProvider);
                     mainApp.UseDefaultFiles(new DefaultFilesOptions
                     {
                         FileProvider = new PhysicalFileProvider(_serverConfigurationManager.ApplicationPaths.WebPath),

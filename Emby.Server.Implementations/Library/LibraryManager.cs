@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-30, 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-13, 2026-11-15, 2026-11-29, 2026-12-13, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-07-29, 2026-09-09, 2026-09-30, 2026-10-01, 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-13, 2026-11-15, 2026-11-29, 2026-12-13, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-27.
 #pragma warning disable CS1591
 #pragma warning disable CA5394
 
@@ -629,11 +629,19 @@ namespace Emby.Server.Implementations.Library
                 externalDataManager.DeleteExternalItemFiles(child);
             }
 
-            _persistenceService.DeleteItems(new LibraryItemRemoval([item.Id, .. children.Select(f => f.Id)], options.RemovalReason));
+            var takingOver = _persistenceService.DeleteItems(new LibraryItemRemoval([item.Id, .. children.Select(f => f.Id)], options.RemovalReason));
             _cache.TryRemove(item.Id, out _);
             foreach (var child in children)
             {
                 _cache.TryRemove(child.Id, out _);
+            }
+
+            foreach (var id in takingOver)
+            {
+                if (GetItemById(id) is { } successor)
+                {
+                    ReattachUserDataAsync(successor, CancellationToken.None).GetAwaiter().GetResult();
+                }
             }
 
             if (parent is Folder folder)
@@ -1938,15 +1946,35 @@ namespace Emby.Server.Implementations.Library
             return _countService.GetItemCountsForNameItem(kind, id, relatedItemKinds, query);
         }
 
-        public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, Guid? userId)
+        public Dictionary<Guid, int> GetChildCountBatch(IReadOnlyList<Guid> parentIds, User? user)
         {
-            return _countService.GetChildCountBatch(parentIds, userId);
+            return _countService.GetChildCountBatch(parentIds, user is null ? null : CreateLinkedCountQuery(user));
         }
 
         /// <inheritdoc/>
         public Dictionary<Guid, (int Played, int Total)> GetPlayedAndTotalCountBatch(IReadOnlyList<Guid> folderIds, User user)
         {
-            return _countService.GetPlayedAndTotalCountBatch(folderIds, user);
+            return _countService.GetPlayedAndTotalCountBatch(folderIds, CreateLinkedCountQuery(user));
+        }
+
+        private InternalItemsQuery CreateLinkedCountQuery(User user)
+        {
+            var query = new InternalItemsQuery(user);
+            ConfigureLinkedAccess(query, user);
+            return query;
+        }
+
+        /// <inheritdoc/>
+        public void ConfigureLinkedAccess(InternalItemsQuery query, User user)
+        {
+            ArgumentNullException.ThrowIfNull(query);
+            ArgumentNullException.ThrowIfNull(user);
+
+            // Everyone else can open every library, so looking the libraries up would change nothing.
+            if (!user.HasPermission(PermissionKind.EnableAllFolders) || user.GetPreference(PreferenceKind.BlockedMediaFolders).Length > 0)
+            {
+                AddUserToQuery(query, user);
+            }
         }
 
         public IReadOnlyList<BaseItem> GetItemList(InternalItemsQuery query, List<BaseItem> parents)
@@ -3041,7 +3069,25 @@ namespace Emby.Server.Implementations.Library
         /// <inheritdoc />
         public async Task ReattachUserDataAsync(BaseItem item, CancellationToken cancellationToken)
         {
-            await _persistenceService.ReattachUserDataAsync(item, cancellationToken).ConfigureAwait(false);
+            var relinked = await _persistenceService.ReattachUserDataAsync(item, cancellationToken).ConfigureAwait(false);
+
+            // The stored entries changed, so the loaded playlist or collection and its file must follow.
+            foreach (var (parentId, stored) in relinked)
+            {
+                if (GetItemById(parentId) is not Folder parent)
+                {
+                    continue;
+                }
+
+                var loaded = parent.LinkedChildren
+                    .Where(child => child.ItemId.HasValue)
+                    .GroupBy(child => child.ItemId!.Value)
+                    .ToDictionary(group => group.Key, group => group.First());
+                parent.LinkedChildren = stored
+                    .Select(entry => loaded.TryGetValue(entry.ItemId, out var child) ? child : new LinkedChild { ItemId = entry.ItemId, Type = entry.Type })
+                    .ToArray();
+                await RunMetadataSavers(parent, ItemUpdateType.MetadataEdit).ConfigureAwait(false);
+            }
         }
 
         public async Task RunMetadataSavers(BaseItem item, ItemUpdateType updateReason)

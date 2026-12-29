@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-09, 2026-10-12, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-05, 2026-12-06, 2026-12-23, 2026-12-24, 2026-12-25.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-09, 2026-10-12, 2026-10-13, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-05, 2026-12-06, 2026-12-23, 2026-12-24, 2026-12-25, 2026-12-27.
 #pragma warning disable RS0030 // Do not use banned APIs
 
 using System;
@@ -1031,7 +1031,8 @@ namespace Jellyfin.Server.Implementations.Users
 
         internal static void ThrowIfInvalidUsername(string name)
         {
-            if (!string.IsNullOrWhiteSpace(name) && ValidUsernameRegex().IsMatch(name))
+            // "." and ".." mean a folder wherever a name becomes part of a path.
+            if (!string.IsNullOrWhiteSpace(name) && name is not ("." or "..") && ValidUsernameRegex().IsMatch(name))
             {
                 return;
             }

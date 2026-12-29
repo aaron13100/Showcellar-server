@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-21, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-29.
 """Retain public component source archives and notices beside candidate binaries."""
 
 from __future__ import annotations
@@ -270,7 +270,9 @@ def stage_gpl_licenses(output: Path) -> None:
             (output / f"GPL-{version}.txt").write_bytes(member.read())
 
 
-def collect_managed_sources(output: Path, runtimes: dict[str, Path]) -> tuple[list[dict], list[dict]]:
+def collect_managed_sources(
+    output: Path, runtimes: dict[str, Path], *, linux: bool = False,
+) -> tuple[list[dict], list[dict]]:
     """Retain actual source bindings and the LGPL replacement materials."""
     graphs = []
     packages = {}
@@ -320,15 +322,25 @@ def collect_managed_sources(output: Path, runtimes: dict[str, Path]) -> tuple[li
             if member is None:
                 raise ValueError(f"missing {license_name} license text")
             (kit / f"{license_name}.txt").write_bytes(member.read())
+    if linux:
+        replacement = (
+            "For a derived image, replace /jellyfin/BDInfo.dll or /jellyfin/TagLibSharp.dll "
+            "with the matching assembly for that architecture and test with isolated volumes. "
+        )
+    else:
+        replacement = (
+            "On a copy of the app, replace BDInfo.dll or TagLibSharp.dll under "
+            "Contents/Resources/Runtimes/<rid>/Server for the target architecture, "
+            "re-sign the copy, and test with isolated state. "
+        )
     (kit / "REBUILD-AND-RELINK.txt").write_text(
         "Each managed source entry identifies its exact repository and commit or archive. "
         "For Git sources use git clone, git checkout <commit>, and git submodule update --init --recursive.\n"
         "Extract the supplied BDInfo and TagLibSharp archives. From each extracted root, "
         "build src/BDInfo/BDInfo.csproj and src/TaglibSharp/TaglibSharp.csproj respectively "
-        "with a compatible .NET SDK. On a copy of the app, replace BDInfo.dll or "
-        "TagLibSharp.dll under Contents/Resources/Runtimes/<rid>/Server for the target "
-        "architecture, re-sign the copy, and test with isolated state. You may modify "
-        "these libraries and reverse engineer the combined work to debug your modifications.\n"
+        f"with a compatible .NET SDK. {replacement}"
+        "You may modify these libraries and reverse engineer the combined work "
+        "to debug your modifications.\n"
         "SQLite source ID and observed compile options are supplied. Build the SQLite "
         "amalgamation as libe_sqlite3 for the target architecture; the original native "
         "package build invocation is unknown.\n", encoding="utf-8")
@@ -350,8 +362,8 @@ def collect(
         for rid in sorted(runtimes)
     }
     sources = {
-        "intro-skipper-source.tar.gz": "https://github.com/intro-skipper/intro-skipper/archive/6e0cb179007ac4c16cd9f358e9a617e791e9bf06.tar.gz",
-        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/6e0cb179007ac4c16cd9f358e9a617e791e9bf06/LICENSE",
+        "intro-skipper-source.tar.gz": "https://codeload.github.com/intro-skipper/intro-skipper/tar.gz/721697ae88f961200e5afee31204c35296957102",
+        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/721697ae88f961200e5afee31204c35296957102/LICENSE",
     }
     for name, url in sources.items():
         with urllib.request.urlopen(url, timeout=120) as source, (output / name).open("xb") as target:

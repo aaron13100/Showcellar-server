@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-11, 2026-11-15, 2026-12-06, 2026-12-20, 2026-12-21.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-11, 2026-11-15, 2026-12-06, 2026-12-20, 2026-12-21, 2026-12-24, 2026-12-25.
 #pragma warning disable CS1591
 using System;
 using System.Threading;
@@ -38,6 +38,15 @@ public interface IPlaybackPreparationService
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A task that completes when the lease is ended.</returns>
     Task AbandonAsync(Guid requestId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Forgets the failures of a title and of everything beneath it, so files that are waiting or held after
+    /// failing are tried again at the next claim.
+    /// </summary>
+    /// <param name="itemId">The title, season, show or library.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task that completes when the failures no longer count.</returns>
+    Task RetryFailedAsync(Guid itemId, CancellationToken cancellationToken);
 
     Task SubmitResultAsync(Guid requestId, PlaybackPreparationResult result, CancellationToken cancellationToken);
 

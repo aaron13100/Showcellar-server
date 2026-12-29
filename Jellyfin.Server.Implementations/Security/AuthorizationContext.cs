@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05, 2026-12-24, 2026-12-27.
 #pragma warning disable CS1591
 
 using System;
