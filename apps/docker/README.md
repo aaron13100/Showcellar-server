@@ -9,8 +9,13 @@ run. The optional `ffmpeg_run_id` input reuses a successful retained build
 after comparing its FFmpeg recipe, patches and source commits.
 
 A preview run stages the qualified pair in private GHCR packages with
-`candidate-<version>-<run-id>` tags. The release dispatch on `master` uses
-`publish` to apply the version tag to the source and runtime images, followed
+`candidate-<version>-<run-id>` tags. Both packages must already exist with
+private visibility and grant the server repository Actions write access.
+Check both packages' visibility before the first preview. GitHub can make
+a new package public when a public repository's workflow creates it.
+
+The release dispatch on `master` uses `publish` to apply the version tag
+to the source and runtime images, followed
 by `latest` on the runtime. Release and package visibility are managed by the
 release operator. The corresponding source is kept at each version tag.
 

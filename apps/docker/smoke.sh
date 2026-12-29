@@ -25,7 +25,9 @@ wait_for_setup() {
     curl -fsS --max-time 10 -H 'Accept: text/html' -H 'Sec-Fetch-Mode: navigate' \
         -H 'Sec-Fetch-Dest: document' "$base/web/index.html" >"$work/web.html"
     grep -qi '<title>Showcellar</title>' "$work/web.html"
-    curl -fsS --max-time 10 "$base/System/Info/Public" | jq -e '.StartupWizardCompleted == false'
+    # Docker health can report HTTP 200 while the startup API is still returning 503.
+    curl -fsS --retry 20 --retry-delay 2 --retry-max-time 60 --max-time 10 "$base/System/Info/Public" |
+        jq -e '.StartupWizardCompleted == false'
     curl -fsS --max-time 10 "$base/Startup/Configuration" | jq -e 'has("UICulture")'
     printf 'Showcellar web shell and fresh setup configuration served\n'
 }

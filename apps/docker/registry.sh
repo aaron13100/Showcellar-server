@@ -8,18 +8,17 @@ set -Eeuo pipefail
 
 require_private_packages() {
     if [[ "${PUBLISH:-}" == true ]]; then return; fi
-    local image status
+    local image package visibility
     for image in "$IMAGE" "$IMAGE-source"; do
-        status=$(curl -sS --retry 2 --max-time 20 -o /dev/null -w '%{http_code}' --get \
-            --data-urlencode "scope=repository:${image#ghcr.io/}:pull" https://ghcr.io/token)
-        case "$status" in
-            401 | 403) printf 'Anonymous pull denied for %s (%s)\n' "$image" "$status" ;;
-            *)
-                printf 'Preview requires a private GHCR package. Anonymous token request for %s returned %s.\n' \
-                    "$image" "$status" >&2
-                return 1
-                ;;
-        esac
+        package=${image#ghcr.io/}
+        visibility=$(gh api "users/${package%%/*}/packages/container/${package#*/}" --jq .visibility) ||
+            visibility=unavailable
+        if [[ "$visibility" != private ]]; then
+            printf 'Preview requires an existing private GHCR package. Visibility for %s: %s.\n' \
+                "$image" "${visibility:-unavailable}" >&2
+            return 1
+        fi
+        printf 'Verified existing private GHCR package %s\n' "$image"
     done
 }
 
