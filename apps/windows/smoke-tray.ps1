@@ -33,7 +33,7 @@ function Match-Property($Property, $Value) {
 function First-Visible($Root, $Selector, [string]$NamePattern) {
     if (!$Root) { return }
     foreach ($element in $Root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $Selector)) {
-        if ($NamePattern -and $element.Current.Name -notmatch $NamePattern) { continue }
+        if ($NamePattern -and $element.Current.Name.Trim() -notmatch $NamePattern) { continue }
         if ($element.Current.IsEnabled -and !$element.Current.IsOffscreen -and !$element.Current.BoundingRectangle.IsEmpty) {
             return $element
         }
@@ -85,13 +85,12 @@ function Capture-Desktop {
 }
 
 function Open-TrayMenu {
-    $name = [System.Windows.Automation.AutomationElement]::NameProperty
     $windowClass = [System.Windows.Automation.AutomationElement]::ClassNameProperty
     $trayBar = Await-Control 'the Windows taskbar' {
         $script:desktop.FindFirst([System.Windows.Automation.TreeScope]::Children, (Match-Property $windowClass 'Shell_TrayWnd'))
     }
-    $iconSelector = Match-Property $name 'Showcellar'
-    $icon = First-Visible $trayBar $iconSelector
+    $iconName = '^Showcellar$'
+    $icon = First-Visible $trayBar $script:condition $iconName
     if (!$icon) {
         $automationId = [System.Windows.Automation.AutomationElement]::AutomationIdProperty
         $overflowSelector = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]] @(
@@ -127,7 +126,7 @@ function Open-TrayMenu {
         }
         try {
             $icon = Await-Control 'the Showcellar notification icon' {
-                First-Visible $overflow $script:condition '^Showcellar\b'
+                First-Visible $overflow $script:condition $iconName
             }
         } catch {
             foreach ($control in $overflow.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:condition)) {
