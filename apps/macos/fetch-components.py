@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-27.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-27, 2026-12-30.
 """Fetch pinned public native components, retaining hashes and upstream materials."""
 
 from __future__ import annotations
@@ -32,9 +32,12 @@ def download(url: str, destination: Path, digest: str) -> None:
 def build_intro_skipper(archive: Path, plugin: Path) -> None:
     """Build the stable source against the host ABI. The release DLL requires Jellyfin 12.4."""
     with tempfile.TemporaryDirectory() as work:
+        # macOS reaches its temp folder through a symlink. The compiler reports resolved paths, and
+        # upstream's .editorconfig only applies when the project path matches them.
+        base = Path(work).resolve()
         with tarfile.open(archive, "r:gz") as source:
-            source.extractall(work, filter="data")
-        root = Path(work) / f"intro-skipper-{INTRO_COMMIT}"
+            source.extractall(base, filter="data")
+        root = base / f"intro-skipper-{INTRO_COMMIT}"
         project = root / "IntroSkipper/IntroSkipper.csproj"
         references = project.read_text(encoding="utf-8")
         references = references.replace('Jellyfin.Controller" Version="12.4.0"', 'Jellyfin.Controller" Version="12.0.0"')
