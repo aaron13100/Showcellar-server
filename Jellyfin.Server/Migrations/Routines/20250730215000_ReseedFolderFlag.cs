@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-23, 2026-12-24, 2026-12-27.
 #pragma warning disable RS0030 // Do not use banned APIs
 using System.IO;
 using System.Linq;

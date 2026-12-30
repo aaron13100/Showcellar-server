@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-06.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-06, 2026-12-24, 2026-12-27.
 namespace MediaBrowser.Controller.PlaybackPreparation;
 
 /// <summary>Which kind of work a claimant is willing to take on.</summary>

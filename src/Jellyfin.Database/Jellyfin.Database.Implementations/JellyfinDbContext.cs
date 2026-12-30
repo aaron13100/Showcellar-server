@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-04, 2026-11-15, 2026-12-12.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-06, 2026-10-14, 2026-10-31, 2026-11-02, 2026-11-04, 2026-11-15, 2026-12-12, 2026-12-24, 2026-12-25.
 using System;
 using System.Data.Common;
 using System.Linq;
@@ -176,6 +176,11 @@ public class JellyfinDbContext(DbContextOptions<JellyfinDbContext> options, ILog
     /// Gets the <see cref="DbSet{TEntity}"/> containing linked children relationships.
     /// </summary>
     public DbSet<LinkedChildEntity> LinkedChildren => Set<LinkedChildEntity>();
+
+    /// <summary>
+    /// Gets the <see cref="DbSet{TEntity}"/> containing entries waiting for a moved file.
+    /// </summary>
+    public DbSet<DetachedLinkedChild> DetachedLinkedChildren => Set<DetachedLinkedChild>();
 
     /// <summary>
     /// Gets the <see cref="DbSet{TEntity}"/> containing the referenced Providers with ids.

@@ -1,4 +1,4 @@
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-12, 2026-11-15, 2026-12-21.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-12, 2026-11-15, 2026-12-21, 2026-12-24, 2026-12-27.
 """Shared deadline and bounded subprocess execution for macOS smoke drivers."""
 
 from __future__ import annotations

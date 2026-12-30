@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-15, 2026-12-21, 2026-12-23, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-15, 2026-12-21, 2026-12-23, 2026-12-24, 2026-12-27.
 """Assemble a macOS Showcellar.app from already-built release components."""
 
 from __future__ import annotations
@@ -150,7 +150,7 @@ def _reserve_output(output: Path) -> Path:
 
 
 def _intro_skipper_component(path: Path) -> Path:
-    """Require the selected official plugin release and its normal loader manifest."""
+    """Require the selected plugin build and its normal loader manifest."""
     plugin = _directory(path, "Intro Skipper plugin")
     manifest_path = _regular_file(plugin / "meta.json", "Intro Skipper manifest")
     _regular_file(plugin / "IntroSkipper.dll", "Intro Skipper assembly")
@@ -159,9 +159,9 @@ def _intro_skipper_component(path: Path) -> Path:
     except (OSError, UnicodeError, ValueError) as error:
         raise AssemblyError("intro_skipper_manifest_invalid", "The plugin manifest could not be read", manifest_path, error) from error
     if not isinstance(manifest, dict) or str(manifest.get("guid", "")).lower() != "c83d86bb-a1e0-4c35-a113-e2101cf4ee6b":
-        raise AssemblyError("intro_skipper_identity_invalid", "The component must be the official Intro Skipper plugin", manifest_path)
-    if manifest.get("version") != "12.0.4.0" or manifest.get("targetAbi") != "12.0.0.0":
-        raise AssemblyError("intro_skipper_version_invalid", "The component must be Intro Skipper 12.0.4.0 for server ABI 12.0.0.0", manifest_path)
+        raise AssemblyError("intro_skipper_identity_invalid", "The component must be the Intro Skipper plugin", manifest_path)
+    if manifest.get("version") != "12.0.8.0" or manifest.get("targetAbi") != "12.0.0.0":
+        raise AssemblyError("intro_skipper_version_invalid", "The component must be Intro Skipper 12.0.8.0 for server ABI 12.0.0.0", manifest_path)
     if manifest.get("assemblies", []) not in ([], ["IntroSkipper.dll"]) or manifest.get("status", "Active") not in ("Active", 0):
         raise AssemblyError("intro_skipper_loader_invalid", "The plugin must be active and use default discovery or declare IntroSkipper.dll", manifest_path)
     return plugin
@@ -311,7 +311,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime", action="append", required=True, metavar="RID=DIR", help="Runtime directory containing Server and optional Preparation; repeat for each RID")
     parser.add_argument("--web-dir", type=Path, required=True, help="Completed web dist directory containing index.html")
     parser.add_argument("--ffmpeg-dir", type=Path, required=True, help="Complete ffmpeg/ffprobe distribution directory")
-    parser.add_argument("--intro-skipper-plugin", type=Path, required=True, help="Complete official Intro Skipper 12.0.4.0 plugin directory with meta.json")
+    parser.add_argument("--intro-skipper-plugin", type=Path, required=True, help="Complete Intro Skipper 12.0.8.0 plugin directory with meta.json")
     parser.add_argument("--release-materials-dir", type=Path, required=True, help="Existing notices, source, and compliance materials")
     parser.add_argument("--version", required=True, help="Release version written to CFBundleShortVersionString")
     parser.add_argument("--build-number", required=True, help="Build number written to CFBundleVersion")

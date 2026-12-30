@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-04, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-04, 2026-11-15, 2026-12-27.
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -102,12 +102,8 @@ namespace Emby.Server.Implementations.Plugins
             _config = config ?? throw new ArgumentNullException(nameof(config));
             _appHost = appHost;
             _minimumVersion = new Version(0, 0, 0, 1);
-            _plugins = Directory.Exists(_pluginsPath) ? DiscoverPlugins().ToList() : new List<LocalPlugin>();
-            if (!_config.IsStartupWizardCompleted
-                && BundledIntroSkipper.InstallIfNeeded(_pluginsPath, _plugins, LoadManifest, _logger, bundledIntroSkipperPath))
-            {
-                _plugins = DiscoverPlugins().ToList();
-            }
+            BundledIntroSkipper.InstallIfNeeded(_pluginsPath, _config.IsStartupWizardCompleted, LoadManifest, _logger, bundledIntroSkipperPath);
+            _plugins = DiscoverPlugins().ToList();
 
             _assemblyLoadContexts = new List<AssemblyLoadContext>();
         }

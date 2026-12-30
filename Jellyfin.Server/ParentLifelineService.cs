@@ -1,5 +1,6 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-20, 2026-12-23.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-20, 2026-12-23, 2026-12-24, 2026-12-27.
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,10 +17,10 @@ namespace Jellyfin.Server;
 /// The SlopTank Mac launcher starts the server as its child. A force-quit launcher cannot stop that child, and the
 /// orphaned server would keep the data folder lock, so the next launch could not start its own server. The launcher
 /// therefore sets <see cref="EnvironmentKey"/> to "1" on every server it starts. The program runs this service only
-/// then (see <see cref="IsRequested"/>), from before the first library upgrade step: it records the parent process id
-/// when it starts and requests a stop as soon as that id changes, because an orphan is adopted by launchd (process id
-/// 1). A server started by launchd, such as the production one, never has the variable, so this service does not run
-/// there.
+/// then (see <see cref="IsRequested"/>), from before the first library upgrade step. On macOS, it records the parent
+/// process id when it starts and requests a stop as soon as that id changes, because an orphan is adopted by launchd
+/// (process id 1). On Windows, the launcher holds standard input open and the service requests a stop at end of input.
+/// A server started by launchd, such as the production one, never has the variable, so this service does not run there.
 /// </remarks>
 public sealed partial class ParentLifelineService : BackgroundService
 {
@@ -91,6 +92,12 @@ public sealed partial class ParentLifelineService : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            await WatchLauncherInputAsync(stoppingToken).ConfigureAwait(false);
+            return;
+        }
+
         var launcherProcessId = _parentProcessId();
         if (launcherProcessId == InitProcessId)
         {
@@ -115,5 +122,23 @@ public sealed partial class ParentLifelineService : BackgroundService
                 return;
             }
         }
+    }
+
+    private async Task WatchLauncherInputAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            using var input = Console.OpenStandardInput();
+            await input.CopyToAsync(Stream.Null, stoppingToken).ConfigureAwait(false);
+            stoppingToken.ThrowIfCancellationRequested();
+            _logger.LogInformation("Launcher standard input was closed, stopping the server");
+        }
+        catch (IOException exception)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+            _logger.LogWarning(exception, "Could not read launcher standard input, stopping the server");
+        }
+
+        _requestStop();
     }
 }

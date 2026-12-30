@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-25.
 using Jellyfin.Database.Implementations.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
@@ -17,6 +17,7 @@ public sealed class PlaybackPreparationAttemptConfiguration : IEntityTypeConfigu
         builder.Property(value => value.RequestedPath).HasMaxLength(4096).IsRequired();
         builder.Property(value => value.Outcome).HasMaxLength(32);
         builder.Property(value => value.ReasonCode).HasMaxLength(64);
+        builder.Property(value => value.ServerBuild).HasMaxLength(128);
         builder.HasIndex(value => new { value.ItemId, value.Phase, value.LeaseExpiresAtUtc });
         builder.HasIndex(value => value.ItemId)
             .IsUnique()

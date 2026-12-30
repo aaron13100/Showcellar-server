@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-21, 2026-12-24.
+# SlopTank modification notice: added or changed by SlopTank on 2026-11-04, 2026-11-05, 2026-11-15, 2026-12-21, 2026-12-24, 2026-12-27.
 """Retain public component source archives and notices beside candidate binaries."""
 
 from __future__ import annotations
@@ -350,8 +350,8 @@ def collect(
         for rid in sorted(runtimes)
     }
     sources = {
-        "intro-skipper-source.tar.gz": "https://github.com/intro-skipper/intro-skipper/archive/6e0cb179007ac4c16cd9f358e9a617e791e9bf06.tar.gz",
-        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/6e0cb179007ac4c16cd9f358e9a617e791e9bf06/LICENSE",
+        "intro-skipper-source.tar.gz": "https://codeload.github.com/intro-skipper/intro-skipper/tar.gz/721697ae88f961200e5afee31204c35296957102",
+        "intro-skipper-LICENSE": "https://raw.githubusercontent.com/intro-skipper/intro-skipper/721697ae88f961200e5afee31204c35296957102/LICENSE",
     }
     for name, url in sources.items():
         with urllib.request.urlopen(url, timeout=120) as source, (output / name).open("xb") as target:

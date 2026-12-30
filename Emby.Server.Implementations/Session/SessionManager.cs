@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-04, 2026-12-05, 2026-12-13, 2026-12-17, 2026-12-22, 2026-12-23, 2026-12-24.
+// SlopTank modification notice: added or changed by SlopTank on 2026-09-07, 2026-09-08, 2026-09-09, 2026-10-07, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-04, 2026-12-05, 2026-12-13, 2026-12-17, 2026-12-22, 2026-12-23, 2026-12-24, 2026-12-27.
 #nullable disable
 
 using System;
@@ -670,7 +670,7 @@ namespace Emby.Server.Implementations.Session
                             ItemId = session.NowPlayingItem is null ? Guid.Empty : session.NowPlayingItem.Id,
                             SessionId = session.Id,
                             MediaSourceId = session.PlayState?.MediaSourceId,
-                            PositionTicks = session.PlayState?.PositionTicks
+                            PositionTicks = session.LastPlaybackCheckInPositionTicks
                         }).ConfigureAwait(false);
                     }
                     catch (Exception ex)

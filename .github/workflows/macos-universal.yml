@@ -1,4 +1,4 @@
-# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-26, 2026-12-28.
+# SlopTank modification notice: added or changed by SlopTank on 2026-12-25, 2026-12-26, 2026-12-28, 2026-12-30.
 name: Universal Mac artifact
 
 on:
@@ -44,7 +44,7 @@ on:
 
 env:
   WEB_REF: 21cfbb315512bf41e624bd24e6335668d8c9ed88
-  RELEASE_VERSION: 0.2.2
+  RELEASE_VERSION: 0.2.3
   FFMPEG_X64_BUILD_RUN_ID: "51679146755"
   FFMPEG_ARM64_BUILD_RUN_ID: "51673243762"
 
@@ -353,6 +353,7 @@ jobs:
           path: |
             ${{ runner.temp }}/installed-smoke/**
             !${{ runner.temp }}/installed-smoke/mounts/**
+            !${{ runner.temp }}/installed-smoke/Applications/**
           retention-days: 7
 
   artifact:

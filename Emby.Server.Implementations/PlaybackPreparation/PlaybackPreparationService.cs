@@ -1,8 +1,9 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-12, 2026-11-15, 2026-12-06, 2026-12-20, 2026-12-21.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-03, 2026-11-04, 2026-11-11, 2026-11-12, 2026-11-15, 2026-12-06, 2026-12-20, 2026-12-21, 2026-12-24, 2026-12-25.
 // allow-no-test-found: private integration coverage is assigned to sloptank-tests/server/tests.
 #pragma warning disable CS1591
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,6 +25,8 @@ namespace Emby.Server.Implementations.PlaybackPreparation;
 
 public sealed class PlaybackPreparationService : IPlaybackPreparationService
 {
+    // The identity recorded for a claim whose file could not be read.
+    private const string IdentityUnavailable = "identity-unavailable";
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(30);
     private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> ResultGates = new();
 
@@ -33,6 +36,9 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
     private readonly IDbContextFactory<JellyfinDbContext> _dbProvider;
     private readonly IServerApplicationHost _appHost;
     private readonly TimeProvider _timeProvider;
+
+    // Identifies this server and its worker, so a new version of either tries every failed file again.
+    private readonly string _serverBuild;
 
     // Resolved lazily: the library manager depends on this service, so it cannot be injected.
     private readonly Lazy<ILibraryManager?> _library;
@@ -46,7 +52,10 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
         _dbProvider = dbProvider;
         _appHost = appHost;
         _timeProvider = timeProvider;
-        RequiresVerifiedPlayback = PlaybackPreparationHost.ResolveWorkerPath(configuration, AppContext.BaseDirectory) is not null;
+        var workerPath = PlaybackPreparationHost.ResolveWorkerPath(configuration, AppContext.BaseDirectory);
+        RequiresVerifiedPlayback = workerPath is not null;
+        _serverBuild = typeof(PlaybackPreparationService).Module.ModuleVersionId.ToString("N", CultureInfo.InvariantCulture)
+            + "|" + (workerPath is null ? null : MediaFileFingerprint.Read(workerPath));
         _library = new Lazy<ILibraryManager?>(() => appHost.Resolve<ILibraryManager>());
     }
 
@@ -125,6 +134,24 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
         }
     }
 
+    public async Task RetryFailedAsync(Guid itemId, CancellationToken cancellationToken)
+    {
+        var db = await _dbProvider.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await using (db.ConfigureAwait(false))
+        {
+            // Expired attempts never count against a file. The outcome and reason stay for diagnosis.
+            await db.PlaybackPreparationAttempts
+                .Where(value => value.Phase == PlaybackPreparationAttemptPhase.Failed
+                    && (value.ItemId.Equals(itemId)
+                        || db.AncestorIds.Any(link => link.ItemId.Equals(value.ItemId) && link.ParentItemId.Equals(itemId))
+                        || db.BaseItems.Any(version => version.Id.Equals(value.ItemId) && version.PrimaryVersionId.Equals(itemId))))
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(value => value.Phase, PlaybackPreparationAttemptPhase.Expired),
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
     private async Task<PlaybackPreparationRequest?> ClaimCoreAsync(PlaybackPreparationLane lane, CancellationToken cancellationToken)
     {
         var db = await _dbProvider.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -134,6 +161,7 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
             await using (transaction.ConfigureAwait(false))
             {
                 var now = _timeProvider.GetUtcNow().UtcDateTime;
+                var coolDownStart = now - PreparationRetryPolicy.BaseWait;
                 var activePhases = new[] { PlaybackPreparationAttemptPhase.Claimed, PlaybackPreparationAttemptPhase.Preparing };
                 await db.PlaybackPreparationAttempts
                     .Where(value => activePhases.Contains(value.Phase) && value.LeaseExpiresAtUtc <= now)
@@ -155,7 +183,7 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
                             attempt.ItemId.Equals(value.Id)
                             && attempt.Phase == PlaybackPreparationAttemptPhase.Failed
                             && attempt.CompletedAtUtc != null
-                            && attempt.CompletedAtUtc > now.AddMinutes(-5))
+                            && attempt.CompletedAtUtc > coolDownStart)
                         && !db.PlaybackPreparationAttempts.Any(attempt =>
                             attempt.ItemId.Equals(value.Id)
                             && activePhases.Contains(attempt.Phase)
@@ -172,7 +200,7 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
                             && (value.DateModified == null || attempt.CreatedAtUtc >= value.DateModified)));
                 }
 
-                var item = await waiting
+                var candidates = await waiting
                     .Select(value => new
                     {
                         Item = value,
@@ -186,9 +214,41 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
                     .OrderBy(value => value.Item.PlaybackReadiness == PlaybackReadiness.Pending ? 0 : 1)
                     .ThenBy(value => value.Item.PlaybackReadiness == PlaybackReadiness.Pending ? value.Item.DateCreated : value.LastFailure)
                     .ThenBy(value => value.Item.Id)
-                    .Select(value => value.Item)
-                    .FirstOrDefaultAsync(cancellationToken)
+                    .Select(value => new { value.Item.Id, value.Item.Path })
+                    .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
+
+                // Only failures of this build count, and a temporary refusal is not a failure of the file.
+                var failures = (await db.PlaybackPreparationAttempts
+                    .Where(attempt => attempt.Phase == PlaybackPreparationAttemptPhase.Failed
+                        && attempt.ServerBuild == _serverBuild
+                        && attempt.CompletedAtUtc != null
+                        && attempt.ReasonCode != PlaybackPreparationContract.TemporarilyRefusedReason)
+                    .Select(attempt => new { attempt.ItemId, attempt.RequestedObjectIdentity, attempt.CreatedAtUtc, attempt.CompletedAtUtc })
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                    .ToLookup(attempt => attempt.ItemId);
+
+                // The first title that is due, so one that is waiting or held never keeps later titles back.
+                var due = candidates.FirstOrDefault(candidate =>
+                {
+                    var history = failures[candidate.Id];
+                    if (!history.Any())
+                    {
+                        return true;
+                    }
+
+                    var currentIdentity = MediaFileFingerprint.Read(_appHost.ExpandVirtualPath(candidate.Path!)) ?? IdentityUnavailable;
+                    return PreparationRetryPolicy.IsDue(
+                        history
+                            .Where(attempt => string.Equals(attempt.RequestedObjectIdentity, currentIdentity, StringComparison.Ordinal))
+                            .Select(attempt => new PreparationRetryPolicy.Failure(attempt.CreatedAtUtc, attempt.CompletedAtUtc!.Value))
+                            .ToArray(),
+                        now);
+                });
+                var item = due is null
+                    ? null
+                    : await db.BaseItems.SingleOrDefaultAsync(value => value.Id.Equals(due.Id), cancellationToken).ConfigureAwait(false);
                 if (item is null || item.Path is null)
                 {
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -207,14 +267,15 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
                         RequestId = Guid.NewGuid(),
                         ItemId = item.Id,
                         NonceHash = HashNonce(Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()),
-                        RequestedObjectIdentity = "identity-unavailable",
+                        RequestedObjectIdentity = IdentityUnavailable,
                         RequestedPath = path,
                         Phase = PlaybackPreparationAttemptPhase.Failed,
                         CreatedAtUtc = now,
                         LeaseExpiresAtUtc = now,
                         Outcome = PlaybackPreparationContract.UnprobeableOutcome,
                         ReasonCode = "planner_unprobeable",
-                        CompletedAtUtc = now
+                        CompletedAtUtc = now,
+                        ServerBuild = _serverBuild
                     });
                     await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                     await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -234,7 +295,8 @@ public sealed class PlaybackPreparationService : IPlaybackPreparationService
                     RequestedPath = path,
                     Phase = PlaybackPreparationAttemptPhase.Claimed,
                     CreatedAtUtc = now,
-                    LeaseExpiresAtUtc = leaseExpires
+                    LeaseExpiresAtUtc = leaseExpires,
+                    ServerBuild = _serverBuild
                 });
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

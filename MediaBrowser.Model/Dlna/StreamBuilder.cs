@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-11.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-11, 2026-12-24, 2026-12-27.
 using System;
 using System.Collections.Generic;
 using System.Globalization;

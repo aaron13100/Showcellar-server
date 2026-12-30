@@ -1,12 +1,15 @@
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-25.
 using System;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using System.Threading.Tasks;
 using Jellyfin.Api.Constants;
 using Jellyfin.Api.Extensions;
 using Jellyfin.Api.Helpers;
 using MediaBrowser.Common.Api;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.PlaybackPreparation;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.IO;
 using Microsoft.AspNetCore.Authorization;
@@ -26,6 +29,7 @@ public class ItemRefreshController : BaseJellyfinApiController
     private readonly ILibraryManager _libraryManager;
     private readonly IProviderManager _providerManager;
     private readonly IFileSystem _fileSystem;
+    private readonly IPlaybackPreparationService _playbackPreparation;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ItemRefreshController"/> class.
@@ -33,14 +37,17 @@ public class ItemRefreshController : BaseJellyfinApiController
     /// <param name="libraryManager">Instance of <see cref="ILibraryManager"/> interface.</param>
     /// <param name="providerManager">Instance of <see cref="IProviderManager"/> interface.</param>
     /// <param name="fileSystem">Instance of <see cref="IFileSystem"/> interface.</param>
+    /// <param name="playbackPreparation">Instance of <see cref="IPlaybackPreparationService"/> interface.</param>
     public ItemRefreshController(
         ILibraryManager libraryManager,
         IProviderManager providerManager,
-        IFileSystem fileSystem)
+        IFileSystem fileSystem,
+        IPlaybackPreparationService playbackPreparation)
     {
         _libraryManager = libraryManager;
         _providerManager = providerManager;
         _fileSystem = fileSystem;
+        _playbackPreparation = playbackPreparation;
     }
 
     /// <summary>
@@ -59,7 +66,7 @@ public class ItemRefreshController : BaseJellyfinApiController
     [Description("Refreshes metadata for an item.")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public ActionResult RefreshItem(
+    public async Task<ActionResult> RefreshItem(
         [FromRoute, Required] Guid itemId,
         [FromQuery] MetadataRefreshMode metadataRefreshMode = MetadataRefreshMode.None,
         [FromQuery] MetadataRefreshMode imageRefreshMode = MetadataRefreshMode.None,
@@ -71,6 +78,12 @@ public class ItemRefreshController : BaseJellyfinApiController
         if (item is null)
         {
             return NotFound();
+        }
+
+        if (metadataRefreshMode == MetadataRefreshMode.FullRefresh)
+        {
+            // Asking for a full refresh also asks to try files again whose preparation gave up.
+            await _playbackPreparation.RetryFailedAsync(item.Id, HttpContext.RequestAborted).ConfigureAwait(false);
         }
 
         var refreshOptions = new MetadataRefreshOptions(new DirectoryService(_fileSystem))

@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-10-04, 2026-10-14, 2026-10-31, 2026-11-15, 2026-12-25.
 namespace MediaBrowser.Model.PlaybackPreparation;
 
 /// <summary>
@@ -45,4 +45,10 @@ public static class PlaybackPreparationContract
     /// The outcome returned for an operational planner error.
     /// </summary>
     public const string ErrorOutcome = "error";
+
+    /// <summary>
+    /// The <see cref="ErrorOutcome"/> reason for a refusal that says nothing about the file, such as another
+    /// writer holding it. It is retried soon and never counts as a failure of the file.
+    /// </summary>
+    public const string TemporarilyRefusedReason = "temporarily_refused";
 }

@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-12-05.
+// SlopTank modification notice: added or changed by SlopTank on 2026-12-05, 2026-12-24, 2026-12-27.
 // Module: runs a bookkeeping database write off the request path, at most one per key at a time.
 // Owners create one instance per kind of save; there is no static state, timer or hosted service.
 using System;

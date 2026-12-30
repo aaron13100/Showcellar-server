@@ -1,4 +1,4 @@
-// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-13, 2026-11-15.
+// SlopTank modification notice: added or changed by SlopTank on 2026-11-03, 2026-11-13, 2026-11-15, 2026-12-25.
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -35,7 +35,8 @@ public interface IItemPersistenceService
 
     /// <summary>Deletes items and records their removal origin in the same transaction.</summary>
     /// <param name="removal">The records and known origin of the removal.</param>
-    void DeleteItems(LibraryItemRemoval removal);
+    /// <returns>Items still in the library that should now take over what a removed record held.</returns>
+    Guid[] DeleteItems(LibraryItemRemoval removal);
 
     /// <summary>
     /// Saves items to the database.
@@ -57,8 +58,8 @@ public interface IItemPersistenceService
     /// </summary>
     /// <param name="item">The item.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    Task ReattachUserDataAsync(BaseItem item, CancellationToken cancellationToken);
+    /// <returns>The playlists and collections that got an entry back.</returns>
+    Task<RelinkedParent[]> ReattachUserDataAsync(BaseItem item, CancellationToken cancellationToken);
 
     /// <summary>
     /// Updates inherited values.
